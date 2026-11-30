@@ -28,4 +28,16 @@ async function finish(upstream:globalThis.Response,req:Request,res:Response,requ
 }
 async function readAnthropicUsage(r:globalThis.Response):Promise<OpenAIUsage>{try{const b:any=await r.json();return{inputTokens:b.usage?.input_tokens??0,outputTokens:b.usage?.output_tokens??0};}catch{return{inputTokens:0,outputTokens:0};}}
 async function collectCodex(r:globalThis.Response):Promise<any>{const text=await r.text();for(const line of text.split("\n").reverse()){if(!line.startsWith("data: "))continue;try{const e=JSON.parse(line.slice(6));if(e.type==="response.completed")return e.response;}catch{}}throw new Error("Codex stream ended without response.completed");}
-async function streamAsChat(upstream:globalThis.Response,res:Response,model:string,provider:"anthropic"|"openai"){res.status(upstream.status);res.setHeader("content-type","text/event-stream");const text=await upstream.text();const id=`chatcmpl-${Date.now()}`;for(const line of text.split("\n")){if(!line.startsWith("data: "))continue;try{const e=JSON.parse(line.slice(6));const content=provider==="anthropic"&&e.type==="content_block_delta"&&e.delta?.type==="text_delta"?e.delta.text:provider==="openai"&&e.type==="response.output_text.delta"?e.delta:null;if(content!==null)res.write(`data: ${JSON.stringify({id,object:"chat.completion.chunk",created:Math.floor(Date.now()/1000),model,choices:[{index:0,delta:{content},finish_reason:null}]})}\n\n`);}catch{}}res.write(`data: ${JSON.stringify({id,object:"chat.completion.chunk",created:Math.floor(Date.now()/1000),model,choices:[{index:0,delta:{},finish_reason:"stop"}]})}\n\n`);res.write("data: [DONE]\n\n");res.end();}
+async function streamAsChat(upstream:globalThis.Response,res:Response,model:string,provider:"anthropic"|"openai"){
+ res.status(upstream.status);res.setHeader("content-type","text/event-stream");const text=await upstream.text();const id=`chatcmpl-${Date.now()}`,created=Math.floor(Date.now()/1000);
+ const emit=(delta:Record<string,unknown>,finish:string|null=null)=>res.write(`data: ${JSON.stringify({id,object:"chat.completion.chunk",created,model,choices:[{index:0,delta,finish_reason:finish}]})}\n\n`);
+ for(const line of text.split("\n")){if(!line.startsWith("data: "))continue;try{const e=JSON.parse(line.slice(6));
+  if(provider==="anthropic"&&e.type==="content_block_delta"&&e.delta?.type==="text_delta")emit({content:e.delta.text});
+  else if(provider==="openai"&&e.type==="response.output_text.delta")emit({content:e.delta});
+  else if(provider==="anthropic"&&e.type==="content_block_start"&&e.content_block?.type==="tool_use")emit({tool_calls:[{index:e.index??0,id:e.content_block.id,type:"function",function:{name:e.content_block.name,arguments:""}}]});
+  else if(provider==="anthropic"&&e.type==="content_block_delta"&&e.delta?.type==="input_json_delta")emit({tool_calls:[{index:e.index??0,function:{arguments:e.delta.partial_json??""}}]});
+  else if(provider==="openai"&&e.type==="response.output_item.added"&&e.item?.type==="function_call")emit({tool_calls:[{index:e.output_index??0,id:e.item.call_id,type:"function",function:{name:e.item.name,arguments:e.item.arguments??""}}]});
+  else if(provider==="openai"&&e.type==="response.function_call_arguments.delta")emit({tool_calls:[{index:e.output_index??0,function:{arguments:e.delta??""}}]});
+ }catch{}}
+ emit({},text.includes('"tool_use"')||text.includes('"function_call"')?"tool_calls":"stop");res.write("data: [DONE]\n\n");res.end();
+}

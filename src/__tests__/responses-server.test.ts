@@ -64,7 +64,7 @@ describe("forwardOpenAICodexResponse", () => {
 });
 
 describe("toCodexBackendRequest", () => {
-  it("adds ChatGPT Codex backend required fields and strips unsupported output caps", () => {
+  it("adds ChatGPT Codex backend required fields and preserves supported output caps", () => {
     expect(toCodexBackendRequest({
       model: "gpt-5.4-mini",
       input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
@@ -73,6 +73,7 @@ describe("toCodexBackendRequest", () => {
       model: "gpt-5.4-mini",
       instructions: "You are a concise coding assistant.",
       input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      max_output_tokens: 32,
       store: false,
       stream: true,
     });

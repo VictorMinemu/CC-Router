@@ -33,9 +33,8 @@ export function toCodexBackendRequest(body: OpenAIResponsesRequest): OpenAIRespo
   store: false;
   stream: true;
 } {
-  const { max_output_tokens: _maxOutputTokens, ...rest } = body;
   return {
-    ...rest,
+    ...body,
     instructions: body.instructions?.trim() || DEFAULT_CODEX_INSTRUCTIONS,
     store: false,
     stream: true,

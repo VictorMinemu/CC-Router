@@ -7,6 +7,9 @@
 
 ### Added
 
+- OpenAI-compatible `POST /v1/chat/completions` routed by model to Claude Max
+  or ChatGPT/Codex subscriptions, including SSE streaming and function tools.
+- OpenRouter-style provider-prefixed model ids through `GET /v1/models`.
 - Individual API keys with token quotas over 5-hour, 7-day and 30-day windows,
   managed with `cc-router keys`.
 - Usage history persisted to `~/.cc-router/router.db`: raw events for 35 days
