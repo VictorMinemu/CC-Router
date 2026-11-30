@@ -326,6 +326,37 @@ cc-router docker restart [service]  Restart a service
 
 ---
 
+### API keys and quotas
+
+CC-Router can issue individual API keys, each with its own token quota, instead
+of sharing a single secret across every client.
+
+```bash
+cc-router keys create laptop --owner victor --limit-5h 200000 --limit-month 5000000
+cc-router keys list
+cc-router keys limit <id> --limit-5h 400000
+cc-router keys revoke <id>
+```
+
+The plaintext key is shown once, at creation — only its SHA-256 is stored.
+Point a client at the router with it exactly as with the shared secret, via
+`ANTHROPIC_AUTH_TOKEN` or the `x-api-key` header.
+
+Quotas count every token type, cache reads included, over 5-hour, 7-day and
+30-day windows. Exhausting one returns HTTP 429 with `retry-after` and
+`x-ccrouter-quota-*` headers describing which window closed and when it reopens.
+Windows are measured in hourly buckets, so they are slightly conservative: they
+cover between N and N+1 hours and block a little early rather than a little late.
+
+Quota changes made from the CLI take effect when the proxy restarts.
+
+**The existing shared `proxySecret` keeps working**, treated as an unlimited
+key, so upgrading breaks nothing.
+
+**Requires Node >= 22.5** for the built-in `node:sqlite` module.
+
+---
+
 ## Modes of operation
 
 ### Standalone (default — no Docker)
