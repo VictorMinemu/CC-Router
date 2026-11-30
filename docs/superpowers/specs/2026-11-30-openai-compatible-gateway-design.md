@@ -141,9 +141,9 @@ habilitados de ambos proveedores con el prefijo y `owned_by` = proveedor.
 | `parallel_tool_calls: false` | `disable_parallel_tool_use` | nativo |
 | `stream`, `stream_options.include_usage` | traducción SSE | traducción SSE |
 | `max_tokens` / `max_completion_tokens` | `max_tokens` (por defecto el máximo del modelo) | ignorado (el backend lo rechaza) |
-| `temperature`, `top_p`, `stop` | nativo | ignorado si el backend lo rechaza |
+| `temperature`, `top_p`, `stop` | nativo | **ignorados y declarados** (`temperature`/`top_p` → 400 en Codex, spike §4) |
 | `response_format: json_object` | emulado: instrucción + validación | `text.format` |
-| `response_format: json_schema` | emulado: herramienta forzada con el esquema, respuesta reconvertida a contenido | `text.format` json_schema |
+| `response_format: json_schema` | emulado: herramienta única + `tool_choice:auto` + instrucción + validación/reintento (tool_choice forzado da 400 en suscripción, spike §6) | `text.format` json_schema (nativo) |
 | `reasoning_effort` | `thinking` con presupuesto por nivel | `reasoning.effort` |
 | `n > 1` | emulado: n peticiones en paralelo, `choices` combinados | ídem |
 | `web_search_options` | herramienta de búsqueda web de Anthropic | herramienta `web_search` |
@@ -209,8 +209,12 @@ privado. Confirmar con un spike antes de construir (fase 0).
   como entrada, `tools: [{ type: "image_generation", size, quality,
   background, output_format, … }]` y `tool_choice` forzando la herramienta. El
   resultado `image_generation_call` (base64) se devuelve como `data[].b64_json`.
-  `n > 1` se emula con peticiones en paralelo. `response_format: "url"` → 400
-  (gpt-image solo devuelve base64; no se alojan ficheros).
+  Se usa el endpoint dedicado `/backend-api/codex/images/generations` con
+  `gpt-image-2` (spike §6), no la herramienta Responses. `n > 1` se emula con
+  peticiones en paralelo (el backend ignora `n`). `response_format: "url"` →
+  400 (solo base64; no se alojan ficheros). No se envía `output_format` al
+  backend (rompe `size`): la conversión de formato se hace en el gateway. La
+  contabilidad usa `usage.output_tokens_details.image_tokens` real.
 - `/v1/images/edits` (multipart, como OpenAI): imágenes de entrada como
   `input_image`, máscara como `input_image_mask` si el spike confirma que el
   backend la acepta; si no, la máscara se rechaza con 400.
@@ -255,6 +259,12 @@ prefijo de sistema/instrucciones. El contenido del cuerpo puede usar
 cualquier función que el CLI oficial también usa: imágenes, herramientas,
 búsqueda web, thinking. Los betas de `anthropic-beta` necesarios para una
 función se añaden al conjunto del perfil, nunca se sustituye.
+
+**Prefijo de sistema de Claude = clave de facturación (spike §6).** Toda
+petición a Claude debe llevar un bloque `system` cuyo primer elemento sea la
+línea del agente de Claude Code; sin ella Anthropic responde 429 y no factura
+a la suscripción. Es obligatoria, no opcional, y va antes del system del
+cliente. Las cabeceras no deciden la facturación; el prefijo sí.
 
 - **Claude Code.** Cabeceras `user-agent`, `x-app`, `anthropic-version`,
   `anthropic-beta` (incluye `claude-code-…` y `oauth-2025-04-20`) y
