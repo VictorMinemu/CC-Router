@@ -30,12 +30,14 @@ describe("401",()=>{
   it("rejects unknown",()=>{const {mw}=setup(),r=res(),n=vi.fn();mw(req({authorization:"Bearer nope"}),r,n);expect(r.statusCode).toBe(401);expect(n).not.toHaveBeenCalled();});
   it("rejects missing",()=>{const {mw}=setup(),r=res();mw(req({}),r,vi.fn());expect(r.statusCode).toBe(401);});
   it("uses anthropic envelope",()=>{const {mw}=setup(),r=res();mw(req({authorization:"Bearer nope"}),r,vi.fn());expect(r.body).toMatchObject({type:"error",error:{type:"authentication_error"}});});
+  it("uses OpenAI envelope for chat completions",()=>{const {mw}=setup(),r=res();mw(req({authorization:"Bearer nope"},"/v1/chat/completions"),r,vi.fn());expect(r.body).toEqual({error:{message:"Invalid or missing proxy authentication token",type:"authentication_error",param:null,code:"authentication_error"}});});
   it("rejects revoked",()=>{const {repo,registry,mw,secret,row}=setup();repo.revoke(row.id,NOW);registry.reload();const r=res();mw(req({authorization:`Bearer ${secret}`}),r,vi.fn());expect(r.statusCode).toBe(401);});
 });
 describe("429",()=>{
   function blocked(){const x=setup({limit5h:100});x.registry.recordUsage(x.row.id,NOW,120);const r=res();x.mw(req({authorization:`Bearer ${x.secret}`}),r,vi.fn());return r;}
   it("blocks exhausted",()=>expect(blocked().statusCode).toBe(429));
   it("uses envelope",()=>expect(blocked().body).toMatchObject({type:"error",error:{type:"rate_limit_error"}}));
+  it("uses OpenAI envelope for chat completions",()=>{const x=setup({limit5h:100});x.registry.recordUsage(x.row.id,NOW,120);const r=res();x.mw(req({authorization:`Bearer ${x.secret}`},"/v1/chat/completions"),r,vi.fn());expect(r.body).toMatchObject({error:{type:"rate_limit_error",code:"rate_limit_exceeded",param:null}});expect(r.body.type).toBeUndefined();});
   it("sets retry-after",()=>expect(Number(blocked().headers["retry-after"])).toBeGreaterThanOrEqual(1));
   it("reports quota headers as HTTP strings",()=>{const r=blocked();expect(r.headers["x-ccrouter-quota-window"]).toBe("5h");expect(r.headers["x-ccrouter-quota-used"]).toBe("120");expect(r.headers["x-ccrouter-quota-limit"]).toBe("100");expect(r.headers["x-ccrouter-quota-reset"]).toMatch(/^\d+$/);});
 });

@@ -602,6 +602,12 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       try { return pool.getNext(); } catch { return null; }
     },
     getOpenAIAccount: pickOpenAIAccount,
+    prepareAnthropicAccount: async (account) => {
+      if (!needsRefresh(account)) return true;
+      const ready = await refreshAccountToken(account);
+      if (ready) saveAccounts(pool.getAll());
+      return ready;
+    },
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
     onUsage: recordOpenAIUsage,
