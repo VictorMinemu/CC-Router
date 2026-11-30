@@ -355,6 +355,37 @@ key, so upgrading breaks nothing.
 
 **Requires Node >= 22.5** for the built-in `node:sqlite` module.
 
+### OpenAI-compatible gateway
+
+CC-Router exposes an OpenRouter-style Chat Completions endpoint backed by the
+connected Claude Max and ChatGPT subscriptions. Select the provider with the
+model id; the same API key and quota apply to both.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:3456/v1", api_key="ccr_...")
+
+response = client.chat.completions.create(
+    model="anthropic/claude-sonnet-4-6",  # or openai/gpt-5-codex
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(response.choices[0].message.content)
+```
+
+Streaming and function tools use the standard OpenAI shapes:
+
+```python
+for chunk in client.chat.completions.create(
+    model="openai/gpt-5-codex",
+    messages=[{"role": "user", "content": "Explain WAL briefly"}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+Discover available subscription models with `GET /v1/models`.
+
 ---
 
 ## Modes of operation

@@ -24,6 +24,7 @@ import type { OpenAISubscriptionAccount } from "../providers/openai/token-refres
 import { mountResponsesRoutes } from "./responses-server.js";
 import { mountMessagesCrossProviderRoute } from "./messages-cross-route.js";
 import { mountModelsRoute } from "./models-server.js";
+import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
 
@@ -595,6 +596,22 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       error: details.statusCode >= 400 ? `OpenAI upstream returned ${details.statusCode}` : null,
     });
   };
+
+  mountChatCompletionsRoute(app, {
+    getAnthropicAccount: () => {
+      try { return pool.getNext(); } catch { return null; }
+    },
+    getOpenAIAccount: pickOpenAIAccount,
+    prepareAnthropicAccount: async (account) => {
+      if (!needsRefresh(account)) return true;
+      const ready = await refreshAccountToken(account);
+      if (ready) saveAccounts(pool.getAll());
+      return ready;
+    },
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    modelRouting,
+    onUsage: recordOpenAIUsage,
+  });
 
   mountResponsesRoutes(app, {
     getOpenAIAccount: pickOpenAIAccount,

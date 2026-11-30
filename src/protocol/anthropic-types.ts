@@ -41,4 +41,8 @@ export interface AnthropicMessagesRequest {
   messages: AnthropicMessage[];
   tools?: AnthropicTool[];
   stream?: boolean;
+  temperature?: number;
+  top_p?: number;
+  tool_choice?: { type: "auto" | "any" | "none" | "tool"; name?: string };
+  metadata?: { user_id?: string };
 }

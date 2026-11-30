@@ -54,6 +54,9 @@ export interface OpenAIResponsesRequest {
   max_output_tokens?: number;
   stream?: boolean;
   store?: boolean;
+  tool_choice?: "none" | "auto" | "required" | { type: "function"; name: string };
+  parallel_tool_calls?: boolean;
+  text?: { format: { type: "text" | "json_object" | "json_schema"; name?: string; schema?: Record<string, unknown>; strict?: boolean } };
 }
 
 export interface OpenAIResponseOutputMessage {
