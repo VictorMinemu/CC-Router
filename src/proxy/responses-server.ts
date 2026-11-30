@@ -5,6 +5,7 @@ import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.
 import type { OpenAIResponsesRequest } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
+import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.js";
 
 type ForwardOpenAI = typeof forwardOpenAICodexResponse;
 
@@ -13,6 +14,7 @@ export interface ResponsesRoutesOptions {
   prepareOpenAIAccount?: (account: OpenAISubscriptionAccount) => Promise<boolean>;
   forwardOpenAI?: ForwardOpenAI;
   modelRouting?: ModelRoutingConfig;
+  onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
 }
 
 function isResponsesRequest(value: unknown): value is OpenAIResponsesRequest {
@@ -108,6 +110,8 @@ export function mountResponsesRoutes(app: Express, opts: ResponsesRoutesOptions)
       body,
       stream: body.stream === true,
     });
+    const usage = readOpenAIUsage(upstream.clone());
     await sendUpstreamResponse(upstream, res);
+    opts.onUsage?.(req, { accountId: account.id, model: route.upstreamModel, statusCode: upstream.status, usage: await usage });
   });
 }

@@ -1,0 +1,62 @@
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "fs";
+import { dirname } from "path";
+import { MIGRATIONS } from "./migrations.js";
+
+export function openDatabase(path: string): DatabaseSync {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA foreign_keys = ON");
+  db.exec("PRAGMA busy_timeout = 5000");
+  return db;
+}
+
+function ensureMigrationTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version    INTEGER PRIMARY KEY,
+      name       TEXT NOT NULL,
+      applied_at INTEGER NOT NULL
+    )
+  `);
+}
+
+export function currentSchemaVersion(db: DatabaseSync): number {
+  ensureMigrationTable(db);
+  const row = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as {
+    v: number | null;
+  };
+  return row?.v ?? 0;
+}
+
+export function runMigrations(db: DatabaseSync): number {
+  ensureMigrationTable(db);
+  const from = currentSchemaVersion(db);
+  const pending = MIGRATIONS.filter((migration) => migration.version > from).sort(
+    (a, b) => a.version - b.version,
+  );
+  if (pending.length === 0) return 0;
+
+  const record = db.prepare(
+    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+  );
+  for (const migration of pending) {
+    db.exec("BEGIN");
+    try {
+      db.exec(migration.sql);
+      record.run(migration.version, migration.name, Date.now());
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw new Error(
+        `Migration ${migration.version} (${migration.name}) failed: ${(error as Error).message}`,
+      );
+    }
+  }
+  return pending.length;
+}
+
+export function closeDatabase(db: DatabaseSync): void {
+  db.close();
+}
