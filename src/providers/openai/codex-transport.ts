@@ -8,6 +8,7 @@ export interface ForwardOpenAICodexResponseOptions {
   account: OpenAISubscriptionAccount;
   body: OpenAIResponsesRequest;
   stream: boolean;
+  headers?: Record<string, string>;
 }
 
 export async function forwardOpenAICodexResponse(
@@ -20,6 +21,7 @@ export async function forwardOpenAICodexResponse(
       authorization: `Bearer ${opts.account.accessToken}`,
       "content-type": "application/json",
       accept: "text/event-stream",
+      ...opts.headers,
     },
     body: JSON.stringify(body),
   });
