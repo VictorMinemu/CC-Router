@@ -44,3 +44,6 @@ describe("degraded",()=>{
   it("rejects wrong",()=>{const m=createKeyAuthMiddleware({registry:null,legacySecret:"old"}),r=res();m(req({authorization:"Bearer no"}),r,vi.fn());expect(r.statusCode).toBe(401);});
   it("allows all without secret",()=>{const m=createKeyAuthMiddleware({registry:null}),n=vi.fn();m(req({}),res(),n);expect(n).toHaveBeenCalledOnce();});
 });
+describe("healthy open mode",()=>{
+  it("allows requests when no legacy secret and no API keys exist",()=>{const db=openDatabase(":memory:");runMigrations(db);const registry=new KeyRegistry({repo:new KeysRepo(db)});registry.reload();const mw=createKeyAuthMiddleware({registry}),next=vi.fn();mw(req({}),res(),next);expect(next).toHaveBeenCalledOnce();});
+});

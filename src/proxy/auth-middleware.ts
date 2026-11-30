@@ -10,6 +10,7 @@ export function createKeyAuthMiddleware(opts: KeyAuthOptions): RequestHandler {
   const exempt=new Set(opts.exemptPaths??["/cc-router/health"]), now=opts.now??Date.now;
   return (req:Request,res:Response,next:NextFunction):void=>{
     if(exempt.has(req.path))return next(); const secret=extractPresentedSecret(req.headers as Record<string,unknown>);
+    if(!opts.legacySecret && opts.registry && !opts.registry.hasKeys()) return next();
     if(!opts.registry){if(!opts.legacySecret)return next();if(matches(secret,opts.legacySecret)){req._ccKeyId=null;return next();}return unauthorized(res,"Invalid or missing proxy authentication token");}
     const found=opts.registry.resolve(secret,now());
     if(found.kind==="legacy"){req._ccKeyId=null;return next();}

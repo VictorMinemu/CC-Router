@@ -13,6 +13,7 @@ export class KeyRegistry {
   private readonly rings = new Map<string, UsageRing>(); private readonly legacyBuf: Buffer | null;
   constructor(private readonly opts: KeyRegistryOptions) { this.legacyBuf = opts.legacySecret ? Buffer.from(opts.legacySecret, "utf-8") : null; }
   reload(): void { const rows = this.opts.repo.listAll(); this.byHash = new Map(rows.map((r) => [r.keyHash, r])); this.byId = new Map(rows.map((r) => [r.id, r])); }
+  hasKeys(): boolean { return this.byId.size > 0; }
   seed(buckets: SeedBucket[]): void { for (const b of buckets) if (this.byId.has(b.keyId)) this.ringFor(b.keyId).seed(b.hourStart, b.tokens); }
   resolve(presented: string, now = Date.now()): ResolveResult {
     if (this.legacyBuf) { const buf = Buffer.from(presented, "utf-8"); if (buf.length === this.legacyBuf.length && timingSafeEqual(buf, this.legacyBuf)) return { kind: "legacy" }; }

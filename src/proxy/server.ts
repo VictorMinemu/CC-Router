@@ -571,16 +571,43 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
   });
 
+  const recordOpenAIUsage = (
+    req: Request,
+    details: { accountId: string; model: string; statusCode: number; usage: { inputTokens: number; outputTokens: number } },
+  ): void => {
+    const ts = Date.now();
+    const keyId = req._ccKeyId ?? null;
+    const tokens = details.usage.inputTokens + details.usage.outputTokens;
+    if (keyId && keys.registry) keys.registry.recordUsage(keyId, ts, tokens);
+    keys.writer?.enqueue({
+      ts,
+      keyId,
+      accountId: details.accountId,
+      model: details.model,
+      inputTokens: details.usage.inputTokens,
+      outputTokens: details.usage.outputTokens,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      statusCode: details.statusCode,
+      durationMs: req._startTime ? ts - req._startTime : 0,
+      path: req.path,
+      source: req.headers["x-claude-code-session-id"] ? "cli" : "api",
+      error: details.statusCode >= 400 ? `OpenAI upstream returned ${details.statusCode}` : null,
+    });
+  };
+
   mountResponsesRoutes(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
+    onUsage: recordOpenAIUsage,
   });
 
   mountMessagesCrossProviderRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
+    onUsage: recordOpenAIUsage,
   });
 
   // ─── Proxy middleware ──────────────────────────────────────────────────────
