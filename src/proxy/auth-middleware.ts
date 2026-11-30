@@ -16,7 +16,7 @@ export function createKeyAuthMiddleware(opts: KeyAuthOptions): RequestHandler {
     if(found.kind==="unknown")return unauthorized(res,"Invalid or missing proxy authentication token");
     if(found.kind==="rejected")return unauthorized(res,`API key ${found.reason}`);
     const quota=opts.registry.quotaFor(found.key.id,now());
-    if(!quota.allowed){const retry=Math.max(1,Math.ceil((quota.resetAt-now())/1000));res.set("retry-after",String(retry));res.set("x-ccrouter-quota-window",quota.window);res.set("x-ccrouter-quota-used",quota.used);res.set("x-ccrouter-quota-limit",quota.limit);res.set("x-ccrouter-quota-reset",Math.ceil(quota.resetAt/1000));res.status(429).json({type:"error",error:{type:"rate_limit_error",message:`Key quota exhausted for the ${quota.window} window (${quota.used}/${quota.limit} tokens). Retry in ${retry}s.`}});return;}
+    if(!quota.allowed){const retry=Math.max(1,Math.ceil((quota.resetAt-now())/1000));res.set("retry-after",String(retry));res.set("x-ccrouter-quota-window",quota.window);res.set("x-ccrouter-quota-used",String(quota.used));res.set("x-ccrouter-quota-limit",String(quota.limit));res.set("x-ccrouter-quota-reset",String(Math.ceil(quota.resetAt/1000)));res.status(429).json({type:"error",error:{type:"rate_limit_error",message:`Key quota exhausted for the ${quota.window} window (${quota.used}/${quota.limit} tokens). Retry in ${retry}s.`}});return;}
     req._ccKeyId=found.key.id;next();
   };
 }

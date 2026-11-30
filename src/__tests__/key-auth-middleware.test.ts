@@ -37,7 +37,7 @@ describe("429",()=>{
   it("blocks exhausted",()=>expect(blocked().statusCode).toBe(429));
   it("uses envelope",()=>expect(blocked().body).toMatchObject({type:"error",error:{type:"rate_limit_error"}}));
   it("sets retry-after",()=>expect(Number(blocked().headers["retry-after"])).toBeGreaterThanOrEqual(1));
-  it("reports quota headers",()=>{const r=blocked();expect(r.headers["x-ccrouter-quota-window"]).toBe("5h");expect(r.headers["x-ccrouter-quota-used"]).toBe(120);expect(r.headers["x-ccrouter-quota-limit"]).toBe(100);});
+  it("reports quota headers as HTTP strings",()=>{const r=blocked();expect(r.headers["x-ccrouter-quota-window"]).toBe("5h");expect(r.headers["x-ccrouter-quota-used"]).toBe("120");expect(r.headers["x-ccrouter-quota-limit"]).toBe("100");expect(r.headers["x-ccrouter-quota-reset"]).toMatch(/^\d+$/);});
 });
 describe("degraded",()=>{
   it("accepts legacy",()=>{const m=createKeyAuthMiddleware({registry:null,legacySecret:"old"}),n=vi.fn();m(req({authorization:"Bearer old"}),res(),n);expect(n).toHaveBeenCalledOnce();});
