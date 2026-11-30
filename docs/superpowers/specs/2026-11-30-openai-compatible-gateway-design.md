@@ -228,7 +228,7 @@ privado. Confirmar con un spike antes de construir (fase 0).
 Un único punto de salida por proveedor aplica la identidad justo antes del
 `fetch`/proxy, en todas las rutas, nuevas y existentes.
 
-**Quién es un CLI real.** Las keys de la fase 1 ganan una columna `kind`:
+**Quién es un CLI real.** Las keys de la fase 1 ganan una columna `client_kind`:
 `cli` (la usa el propio Claude Code o Codex CLI del propietario) o `service`
 (por defecto). El `proxySecret` heredado cuenta como `cli`. Esto cambia el
 esquema de `api_keys` del plan de la fase 1 (una columna y su migración).
@@ -356,7 +356,7 @@ Matriz de parámetros ignorados frente a rechazados; formato OpenRouter para
 imágenes en el chat; solo `b64_json` en imágenes; reintento solo antes del
 primer byte; perfil de identidad aprendido; límite de cuerpo de 50 MB;
 contabilidad de imágenes por tokens con cifra fija de reserva; el panel queda
-fuera; columna `kind` (`cli`/`service`) en las keys; tráfico `cli` hacia Codex
+fuera; columna `client_kind` (`cli`/`service`) en las keys; tráfico `cli` hacia Codex
 reenvía su identidad propia; rutas nuevas siempre directas, también en modo
 LiteLLM; caché de razonamiento por `tool_call_id`; modelos desconocidos
 validados por el proveedor, no por el descubrimiento; el cuerpo puede usar
