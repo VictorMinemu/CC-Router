@@ -104,7 +104,7 @@ async function collectImageResponse(upstream: globalThis.Response, res: Response
     if (event.type === "error" || event.type === "response.failed") throw new ProviderStreamError(event.error?.message ?? event.response?.error?.message ?? "Image generation failed", usage);
   }} catch (error) { throw error instanceof ProviderStreamError ? error : new ProviderStreamError((error as Error).message, usage); }
   if (!completed) throw new ProviderStreamError("Image stream ended before completion", usage);
-  if (!image?.result) throw new Error("Image provider completed without image data");
+  if (!image?.result) throw new ProviderStreamError("Image provider completed without image data", usage);
   res.json({ created, data: [{ b64_json: image.result, ...(image.revised_prompt ? { revised_prompt: image.revised_prompt } : {}) }], output_format: image.output_format ?? "png", quality: image.quality, size: image.size, usage: publicUsage(usage) });
   return { usage };
 }

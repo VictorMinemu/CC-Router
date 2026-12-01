@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import type { Command } from "commander";
+import { readConfig } from "../config/manager.js";
 import { DB_PATH } from "../config/paths.js";
 import { DEFAULT_RELOAD_INTERVAL_MS } from "../keys/bootstrap.js";
 import { findKeyByRef } from "../keys/key-ref.js";
@@ -94,6 +95,12 @@ function createKey(name: string, o: LimitOptions): void {
     console.log(`  ${chalk.bold(secret.secret)}\n`);
     console.log(chalk.yellow("  This is the only time the key is shown. Store it now."));
     console.log(chalk.gray(APPLY_NOTICE));
+    if (!readConfig().proxySecret) {
+      console.log(chalk.yellow(
+        "  ⚠ No admin secret (proxySecret) is configured. Now that keys exist, every request needs a key,\n"
+        + "    and admin endpoints such as the dashboard need the admin secret. Set one with: cc-router configure\n",
+      ));
+    }
   });
 }
 

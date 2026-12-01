@@ -349,7 +349,7 @@ Quotas count every token type, cache reads included, over 5-hour, 7-day and
 Windows are measured in hourly buckets, so they are slightly conservative: they
 cover between N and N+1 hours and block a little early rather than a little late.
 
-Quota changes made from the CLI take effect when the proxy restarts.
+Key changes made from the CLI (create, revoke, limit) reach a running proxy within 5 seconds — no restart needed. Once any key exists, admin endpoints (`/cc-router/*`, used by the dashboard) require the admin `proxySecret`; API keys can never use them.
 
 **The existing shared `proxySecret` keeps working**, treated as an unlimited
 key, so upgrading breaks nothing.

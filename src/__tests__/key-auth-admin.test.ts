@@ -66,17 +66,15 @@ describe("admin routes require the admin secret", () => {
     expect(next).toHaveBeenCalledOnce();
   });
 
-  it("without an admin secret, allows admin routes only from loopback", () => {
+  it("without an admin secret, refuses unauthenticated admin requests from any address", () => {
     const { mw } = makeSetup();
-    const local = vi.fn();
-    mw(makeReq("/cc-router/accounts", {}, "127.0.0.1"), makeRes(), local);
-    expect(local).toHaveBeenCalledOnce();
-
-    const remoteRes = makeRes();
-    const remote = vi.fn();
-    mw(makeReq("/cc-router/accounts", {}, "203.0.113.7"), remoteRes, remote);
-    expect(remote).not.toHaveBeenCalled();
-    expect(remoteRes.statusCode).toBe(401);
+    for (const address of ["127.0.0.1", "203.0.113.7"]) {
+      const res = makeRes();
+      const next = vi.fn();
+      mw(makeReq("/cc-router/accounts", {}, address), res, next);
+      expect(next).not.toHaveBeenCalled();
+      expect(res.statusCode).toBe(401);
+    }
   });
 
   it("without an admin secret, still rejects a service key on admin routes", () => {

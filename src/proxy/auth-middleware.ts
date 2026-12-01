@@ -23,7 +23,6 @@ export interface KeyAuthOptions {
 
 const DEFAULT_EXEMPT = ["/cc-router/health"];
 const OPENAI_PATHS = ["/v1/chat/completions", "/v1/images/", "/v1/responses", "/v1/models"];
-const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
 export function extractPresentedSecret(headers: Record<string, unknown>): string {
   const auth = String(headers["authorization"] ?? "");
@@ -43,10 +42,6 @@ function isOpenAIPath(path: string): boolean {
 
 function isAdminPath(path: string): boolean {
   return normalizePath(path).startsWith("/cc-router/");
-}
-
-function isLoopback(req: Request): boolean {
-  return LOOPBACK.has(req.socket?.remoteAddress ?? "");
 }
 
 function sameSecret(a: string, b: string): boolean {
@@ -94,14 +89,13 @@ export function createKeyAuthMiddleware(opts: KeyAuthOptions): RequestHandler {
     // No admin secret and no keys at all: historical open mode.
     if (!legacySecret && !registry.hasKeys()) return next();
 
+    // Never trust the socket address for admin access: tunnels and reverse
+    // proxies on the same host make every remote client look like loopback.
     const admin = isAdminPath(req.path);
     if (!presented) {
-      // Without an admin secret, the local dashboard reaches admin routes by loopback.
-      if (admin && !legacySecret && isLoopback(req)) {
-        req._ccKeyId = null;
-        return next();
-      }
-      return unauthorized(req, res);
+      return unauthorized(req, res, admin && !legacySecret
+        ? "Admin endpoints need the proxy admin secret once API keys exist; set proxySecret with `cc-router configure`"
+        : undefined);
     }
 
     const found = registry.resolve(presented, now());

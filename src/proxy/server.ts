@@ -28,6 +28,7 @@ import { mountModelsRoute } from "./models-server.js";
 import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
 import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
+import { probeKeyCount } from "../storage/db.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
@@ -317,14 +318,21 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   });
   if (keys.degraded) {
     console.warn(chalk.yellow(`⚠ ${keys.degradedReason} — running without key quotas`));
-    if (keysStoreExisted) {
-      console.warn(chalk.red("⚠ Existing API key store could not be opened — refusing non-admin requests (503)"));
-    }
+  }
+  // Fail closed only when keys exist (or the store is unreadable, so we cannot
+  // tell). A store with zero keys keeps the historical open behaviour.
+  const storedKeys = keys.degraded && keysStoreExisted ? probeKeyCount(DB_PATH) : 0;
+  const failClosed = keys.degraded && keysStoreExisted && (storedKeys === null || storedKeys > 0);
+  if (failClosed) {
+    console.warn(chalk.red(
+      `⚠ API key store ${DB_PATH} could not be opened${storedKeys === null ? " or read" : ` and holds ${storedKeys} key(s)`} — `
+      + "refusing every request without the admin secret (503). Fix or move the file aside and restart.",
+    ));
   }
   app.use(createKeyAuthMiddleware({
     registry: keys.registry,
     legacySecret: proxySecret,
-    failClosed: keys.degraded && keysStoreExisted,
+    failClosed,
   }));
 
   // ─── Health endpoint (cc-router internal, NOT proxied) ────────────────────
@@ -340,7 +348,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       operational: createOperationalStatus({
         mode,
         target,
-        authRequired: Boolean(proxySecret) || Boolean(keys.registry?.hasKeys()) || (keys.degraded && keysStoreExisted),
+        authRequired: Boolean(proxySecret) || Boolean(keys.registry?.hasKeys()) || failClosed,
         accounts: accountViews,
         modelRouting,
       }),

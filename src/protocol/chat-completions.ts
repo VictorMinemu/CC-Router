@@ -39,9 +39,12 @@ function privateIPv4(host: string): boolean {
     || (a === 192 && b === 168);
 }
 
-/** `::ffff:7f00:1` / `::ffff:127.0.0.1` → `127.0.0.1`; anything else → null. */
-function mappedIPv4(host: string): string | null {
-  const m = /^::ffff:(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host);
+/**
+ * IPv4 embedded in IPv6: mapped (`::ffff:`), IPv4-compatible (`::`) and
+ * NAT64 (`64:ff9b::`), in dotted or hex form. Returns the IPv4 or null.
+ */
+function embeddedIPv4(host: string): string | null {
+  const m = /^(?:::ffff:|::|64:ff9b::)(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host);
   if (!m) return null;
   if (m[1]) return m[1];
   const hi = parseInt(m[2], 16);
@@ -50,8 +53,8 @@ function mappedIPv4(host: string): string | null {
 }
 
 function privateIPv6(host: string): boolean {
-  const mapped = mappedIPv4(host);
-  if (mapped) return privateIPv4(mapped);
+  const embedded = embeddedIPv4(host);
+  if (embedded) return privateIPv4(embedded);
   return host === "::" || host === "::1"
     || /^f[cd][0-9a-f]{0,2}:/.test(host)    // fc00::/7 unique local
     || /^fe[89ab][0-9a-f]?:/.test(host);   // fe80::/10 link local
@@ -89,7 +92,8 @@ function validateTools(req: ChatCompletionRequest): string | null {
   const choice = req.tool_choice as unknown;
   if (choice === undefined || choice === null) return null;
   if (typeof choice === "string") {
-    return TOOL_CHOICE_MODES.has(choice) ? null : "tool_choice must be none, auto, required, or a function";
+    if (!TOOL_CHOICE_MODES.has(choice)) return "tool_choice must be none, auto, required, or a function";
+    return choice === "required" && !req.tools?.length ? "tool_choice \"required\" needs at least one entry in tools" : null;
   }
   const named = choice as Partial<NamedToolChoice>;
   if (named.type !== "function" || typeof named.function?.name !== "string") {
@@ -190,32 +194,35 @@ function anthropicContent(parts: ChatContentPart[]): any[] {
  * response_format, so both are emulated with instructions appended after the
  * client's own system prompt.
  */
-function claudeEmulationInstructions(req: ChatCompletionRequest): string[] {
-  const out: string[] = [];
-  const hasTools = Boolean(req.tools?.length);
+function claudeToolChoiceInstruction(req: ChatCompletionRequest): string | null {
+  if (!req.tools?.length) return null;
   const named = namedToolChoice(req);
-  if (hasTools && named) {
-    out.push(`You must respond by calling the tool \`${named.function.name}\`. Do not answer in plain text.`);
-  } else if (hasTools && req.tool_choice === "required") {
-    out.push("You must call one of the provided tools. Do not answer in plain text.");
-  }
+  if (named) return `You must respond by calling the tool \`${named.function.name}\`. Do not answer in plain text.`;
+  if (req.tool_choice === "required") return "You must call one of the provided tools. Do not answer in plain text.";
+  return null;
+}
+
+function claudeResponseFormatInstruction(req: ChatCompletionRequest): string | null {
   const format = req.response_format;
   if (format?.type === "json_object") {
-    out.push("Respond with a single valid JSON object and nothing else: no prose, no code fences.");
-  } else if (format?.type === "json_schema" && format.json_schema) {
-    out.push(
-      "Respond with a single valid JSON value that conforms to this JSON Schema, and nothing else "
-      + `(no prose, no code fences): ${JSON.stringify(format.json_schema.schema)}`,
-    );
+    return "Respond with a single valid JSON object and nothing else: no prose, no code fences.";
   }
-  return out;
+  if (format?.type === "json_schema" && format.json_schema?.schema) {
+    return "Respond with a single valid JSON value that conforms to this JSON Schema, and nothing else "
+      + `(no prose, no code fences): ${JSON.stringify(format.json_schema.schema)}`;
+  }
+  return null;
+}
+
+function claudeEmulationInstructions(req: ChatCompletionRequest): string[] {
+  return [claudeToolChoiceInstruction(req), claudeResponseFormatInstruction(req)].filter((t): t is string => t !== null);
 }
 
 /** Request parameters that are emulated rather than natively supported on Claude. */
 export function claudeEmulatedParams(req: ChatCompletionRequest): string[] {
   const params: string[] = [];
-  if (req.tools?.length && (req.tool_choice === "required" || namedToolChoice(req))) params.push("tool_choice");
-  if (req.response_format && req.response_format.type !== "text") params.push("response_format");
+  if (claudeToolChoiceInstruction(req)) params.push("tool_choice");
+  if (claudeResponseFormatInstruction(req)) params.push("response_format");
   return params;
 }
 

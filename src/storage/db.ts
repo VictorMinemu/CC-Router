@@ -60,3 +60,23 @@ export function runMigrations(db: DatabaseSync): number {
 export function closeDatabase(db: DatabaseSync): void {
   db.close();
 }
+
+/**
+ * Count API keys through a separate read-only connection. Used when the
+ * keys subsystem failed to start, to decide whether the proxy must fail
+ * closed. Returns null when the file cannot be read as a database at all.
+ */
+export function probeKeyCount(path: string): number | null {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'api_keys'").get();
+    if (!table) return 0;
+    const row = db.prepare("SELECT COUNT(*) AS n FROM api_keys").get() as { n: number };
+    return Number(row.n);
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
