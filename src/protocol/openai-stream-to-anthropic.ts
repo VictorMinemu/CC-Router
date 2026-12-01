@@ -1,4 +1,5 @@
 import { OpenAIProtocolError, parseOpenAIFunctionArguments } from "./openai-function-call.js";
+import { anthropicUsage, incompleteStopReason } from "./anthropic-compat.js";
 
 interface OpenAIStreamEventItem {
   id?: string;
@@ -17,9 +18,11 @@ interface OpenAIStreamEvent {
   response?: {
     id?: string;
     model?: string;
+    incomplete_details?: { reason?: string } | null;
     usage?: {
       input_tokens?: number;
       output_tokens?: number;
+      input_tokens_details?: { cached_tokens?: number };
     };
   };
 }
@@ -38,7 +41,15 @@ interface OpenBlock {
   argumentsJson: string;
 }
 
-export function createOpenAIStreamToAnthropicNormalizer(): OpenAIStreamToAnthropicNormalizer {
+export interface NormalizerOptions {
+  /**
+   * Input tokens to report in message_start. OpenAI only reports usage at the
+   * end; Anthropic clients read message_start, and message_delta corrects it.
+   */
+  estimatedInputTokens?: number;
+}
+
+export function createOpenAIStreamToAnthropicNormalizer(options: NormalizerOptions = {}): OpenAIStreamToAnthropicNormalizer {
   let blocks = new Map<number, OpenBlock>();
   let nextIndex = 0;
   let sawToolUse = false;
@@ -86,7 +97,12 @@ export function createOpenAIStreamToAnthropicNormalizer(): OpenAIStreamToAnthrop
             content: [],
             stop_reason: null,
             stop_sequence: null,
-            usage: { input_tokens: 0, output_tokens: 0 },
+            usage: {
+              input_tokens: options.estimatedInputTokens ?? 0,
+              output_tokens: 0,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+            },
           },
         }];
       }
@@ -180,20 +196,23 @@ export function createOpenAIStreamToAnthropicNormalizer(): OpenAIStreamToAnthrop
         return [...argumentEvent, ...closeBlock(outputIndex)];
       }
 
-      if (event.type === "response.completed") {
-        if ([...blocks.values()].some(block => block.kind === "tool_use")) {
+      if (event.type === "response.completed" || event.type === "response.incomplete") {
+        const incomplete = event.type === "response.incomplete";
+        // A token limit can cut a call short; elsewhere an open call is a broken stream.
+        if (!incomplete && [...blocks.values()].some(block => block.kind === "tool_use")) {
           throw new OpenAIProtocolError("OpenAI function call ended before completion");
         }
         const prefix = [...blocks.keys()].flatMap(closeBlock);
-        const stopReason = sawToolUse ? "tool_use" : sawRefusal ? "refusal" : "end_turn";
-        const outputTokens = event.response?.usage?.output_tokens ?? 0;
+        const stopReason = incomplete
+          ? incompleteStopReason(event.response?.incomplete_details?.reason)
+          : sawToolUse ? "tool_use" : sawRefusal ? "refusal" : "end_turn";
         reset();
         return [
           ...prefix,
           {
             type: "message_delta",
             delta: { stop_reason: stopReason, stop_sequence: null },
-            usage: { output_tokens: outputTokens },
+            usage: anthropicUsage(event.response?.usage),
           },
           { type: "message_stop" },
         ];

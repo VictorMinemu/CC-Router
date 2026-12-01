@@ -488,6 +488,42 @@ tool loops so the model keeps its reasoning. Codex has no `minimal` effort, so
 `minimal` runs as `low`.  
 ⁴ Neither subscription backend accepts audio or video; such parts get a 400.
 
+#### Anthropic Messages API with OpenAI models
+
+`/v1/messages` also runs ChatGPT models, so Anthropic SDKs and Claude Code can
+use them. Name the model as `openai/gpt-6.2-sol`, `gpt-6.2-sol` or an alias such
+as `codex`. Requests, responses, stream events and errors follow the Messages API:
+
+| Feature | ChatGPT (`openai/*`) on `/v1/messages` |
+| --- | --- |
+| Text, system prompt, mid-conversation `system` messages | ✓ |
+| Streaming (named SSE events, usage in `message_start` and `message_delta`) | ✓ |
+| Client tools, `tool_choice` (`auto`, `any`, `tool`, `none`), `disable_parallel_tool_use` | ✓ |
+| Images, PDFs and text documents, including images in `tool_result` | ✓ |
+| `output_config.effort`, `thinking` | mapped to the reasoning effort; no thinking blocks are returned |
+| `usage.cache_read_input_tokens` | ✓ (from OpenAI's cached tokens) |
+| `stop_reason` `max_tokens` when the limit is hit | ✓ |
+| `/v1/messages/count_tokens` | estimated (about 4 characters per token) |
+| `cache_control` | accepted, ignored (OpenAI caches automatically) |
+| Server tools (`web_search`, `web_fetch`, code execution) | 400 — they run on Anthropic's servers |
+| `stop_sequences`, `temperature`, `top_p` | ignored |
+
+A malformed request gets a `400 invalid_request_error`, as on the Anthropic
+API, instead of reaching OpenAI. A conversation over the model's context window
+gets Anthropic's `prompt is too long` error, so Claude Code compacts and retries.
+
+Claude Code doesn't know the context window of an OpenAI model id and assumes
+1M tokens. Tell it the real window, and point its background model at OpenAI
+when no Claude account is connected:
+
+```bash
+export ANTHROPIC_BASE_URL=http://your-server:3456
+export ANTHROPIC_API_KEY=ccr_...
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=272000            # the model's context_length in GET /v1/models
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=openai/gpt-6.2-sol  # background tasks
+claude --model openai/gpt-6.2-sol
+```
+
 #### Drop-in replacement for OpenRouter
 
 Point an OpenRouter client at the router by changing only the base URL and the
