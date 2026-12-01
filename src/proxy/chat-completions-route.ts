@@ -8,6 +8,8 @@ import type { ChatCompletionRequest } from "../protocol/chat-completions-types.j
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import type { Account } from "./types.js";
+import { parseSseJsonEvents } from "./sse-events.js";
+import { ProviderStreamError } from "./provider-stream-error.js";
 
 type Provider = "anthropic" | "openai";
 type ForwardArgs = { body: unknown; headers: Record<string, string>; account: unknown; stream: boolean };
@@ -67,8 +69,14 @@ async function finish(upstream: globalThis.Response, req: Request, res: Response
     return;
   }
   if (request.stream) {
-    const usage = await streamAsChat(upstream, res, request.model, provider, request.stream_options?.include_usage === true);
-    opts.onUsage?.(req, { accountId, model: upstreamModel, statusCode: upstream.status, usage });
+    try {
+      const usage = await streamAsChat(upstream, res, request.model, provider, request.stream_options?.include_usage === true);
+      opts.onUsage?.(req, { accountId, model: upstreamModel, statusCode: upstream.status, usage });
+    } catch (error) {
+      const usage = error instanceof ProviderStreamError ? error.usage : emptyUsage();
+      opts.onUsage?.(req, { accountId, model: upstreamModel, statusCode: 502, usage });
+      throw error;
+    }
     return;
   }
   const body = provider === "anthropic" ? await upstream.json() : await collectCodex(upstream);
@@ -90,13 +98,14 @@ async function streamAsChat(upstream: globalThis.Response, res: Response, model:
   const usage = emptyUsage();
   let finishReason: "stop" | "tool_calls" | "length" = "stop";
   let sawTool = false;
+  let completed = false;
   const emit = (delta: Record<string, unknown>, finish: string | null = null, finalUsage?: OpenAIUsage) => {
     const chunk: Record<string, unknown> = { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }] };
     if (finalUsage) chunk.usage = { prompt_tokens: finalUsage.inputTokens, completion_tokens: finalUsage.outputTokens, total_tokens: finalUsage.inputTokens + finalUsage.outputTokens };
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   };
   emit({ role: "assistant", content: "" });
-  for await (const event of sseEvents(upstream.body)) {
+  try { for await (const event of parseSseJsonEvents(upstream.body)) {
     if (provider === "anthropic") {
       if (event.type === "message_start") {
         usage.inputTokens = event.message?.usage?.input_tokens ?? usage.inputTokens;
@@ -106,11 +115,12 @@ async function streamAsChat(upstream: globalThis.Response, res: Response, model:
         if (event.delta?.stop_reason === "max_tokens") finishReason = "length";
         if (event.delta?.stop_reason === "tool_use") finishReason = "tool_calls";
       } else if (event.type === "content_block_delta" && event.delta?.type === "text_delta") emit({ content: event.delta.text });
+      else if (event.type === "message_stop") completed = true;
       else if (event.type === "content_block_start" && event.content_block?.type === "tool_use") {
         sawTool = true;
         emit({ tool_calls: [{ index: event.index ?? 0, id: event.content_block.id, type: "function", function: { name: event.content_block.name, arguments: "" } }] });
       } else if (event.type === "content_block_delta" && event.delta?.type === "input_json_delta") emit({ tool_calls: [{ index: event.index ?? 0, function: { arguments: event.delta.partial_json ?? "" } }] });
-      else if (event.type === "error") throw new Error(event.error?.message ?? "Anthropic stream failed");
+      else if (event.type === "error") throw new ProviderStreamError(event.error?.message ?? "Anthropic stream failed", usage);
     } else {
       if (event.type === "response.output_text.delta") emit({ content: event.delta });
       else if (event.type === "response.output_item.added" && event.item?.type === "function_call") {
@@ -118,12 +128,14 @@ async function streamAsChat(upstream: globalThis.Response, res: Response, model:
         emit({ tool_calls: [{ index: event.output_index ?? 0, id: event.item.call_id, type: "function", function: { name: event.item.name, arguments: event.item.arguments ?? "" } }] });
       } else if (event.type === "response.function_call_arguments.delta") emit({ tool_calls: [{ index: event.output_index ?? 0, function: { arguments: event.delta ?? "" } }] });
       else if (event.type === "response.completed") {
+        completed = true;
         usage.inputTokens = event.response?.usage?.input_tokens ?? usage.inputTokens;
         usage.outputTokens = event.response?.usage?.output_tokens ?? usage.outputTokens;
         if (event.response?.status === "incomplete") finishReason = "length";
-      } else if (event.type === "error" || event.type === "response.failed") throw new Error(event.error?.message ?? event.response?.error?.message ?? "OpenAI stream failed");
+      } else if (event.type === "error" || event.type === "response.failed") throw new ProviderStreamError(event.error?.message ?? event.response?.error?.message ?? "OpenAI stream failed", usage);
     }
-  }
+  }} catch (error) { throw error instanceof ProviderStreamError ? error : new ProviderStreamError((error as Error).message, usage); }
+  if (!completed) throw new ProviderStreamError(`${provider} stream ended before completion`, usage);
   if (sawTool) finishReason = "tool_calls";
   emit({}, finishReason);
   if (includeUsage) emit({}, null, usage);
@@ -132,29 +144,9 @@ async function streamAsChat(upstream: globalThis.Response, res: Response, model:
   return usage;
 }
 
-async function* sseEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done });
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        const payload = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-        if (!payload || payload === "[DONE]") continue;
-        try { yield JSON.parse(payload); } catch { /* Provider keepalive or malformed event. */ }
-      }
-      if (done) break;
-    }
-  } finally { reader.releaseLock(); }
-}
-
 async function collectCodex(response: globalThis.Response): Promise<any> {
   if (!response.body) throw new Error("Codex response has no body");
-  for await (const event of sseEvents(response.body)) {
+  for await (const event of parseSseJsonEvents(response.body)) {
     if (event.type === "response.completed") return event.response;
     if (event.type === "response.failed" || event.type === "error") throw new Error(event.error?.message ?? event.response?.error?.message ?? "Codex request failed");
   }

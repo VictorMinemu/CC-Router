@@ -3,6 +3,8 @@ import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { OpenAIUsage } from "./openai-usage.js";
+import { parseSseJsonEvents } from "./sse-events.js";
+import { ProviderStreamError } from "./provider-stream-error.js";
 
 interface ImageGenerationRequest {
   prompt?: string;
@@ -41,14 +43,20 @@ export function mountImagesRoute(app: Express, opts: ImagesRouteOptions): void {
       const body = toResponsesRequest(request, responseModel);
       const upstream = await forward({ account, body, stream: true });
       if (!upstream.ok) return error(res, upstream.status, await upstreamMessage(upstream), "upstream_error", "image_generation_failed");
-      const result = req.body.stream === true
-        ? await streamImageResponse(upstream, res)
-        : await collectImageResponse(upstream, res);
-      opts.onUsage?.(req, { accountId: account.id, model: responseModel, statusCode: upstream.status, usage: result.usage });
+      try {
+        const result = req.body.stream === true
+          ? await streamImageResponse(upstream, res)
+          : await collectImageResponse(upstream, res);
+        opts.onUsage?.(req, { accountId: account.id, model: responseModel, statusCode: upstream.status, usage: result.usage });
+      } catch (cause) {
+        const usage = cause instanceof ProviderStreamError ? cause.usage : emptyUsage();
+        opts.onUsage?.(req, { accountId: account.id, model: responseModel, statusCode: 502, usage });
+        throw cause;
+      }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "Image generation failed";
       if (!res.headersSent) error(res, 502, message, "upstream_error", "image_generation_failed");
-      else { res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { message, type: "upstream_error", code: "image_generation_failed" } })}\n\n`); res.end(); }
+      else { res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { message, type: "upstream_error", code: "image_generation_failed" } })}\n\n`); res.write("data: [DONE]\n\n"); res.end(); }
     }
   });
 }
@@ -83,14 +91,18 @@ async function collectImageResponse(upstream: globalThis.Response, res: Response
   let image: any;
   let created = Math.floor(Date.now() / 1000);
   let usage = emptyUsage();
-  for await (const event of events(upstream.body)) {
+  let completed = false;
+  try { for await (const event of parseSseJsonEvents(upstream.body)) {
+    if (event.response?.usage) usage = usageFrom(event.response.usage);
     if (event.type === "response.output_item.done" && event.item?.type === "image_generation_call") image = event.item;
     if (event.type === "response.completed") {
+      completed = true;
       created = event.response?.created_at ?? created;
       usage = usageFrom(event.response?.usage);
     }
-    if (event.type === "error" || event.type === "response.failed") throw new Error(event.error?.message ?? event.response?.error?.message ?? "Image generation failed");
-  }
+    if (event.type === "error" || event.type === "response.failed") throw new ProviderStreamError(event.error?.message ?? event.response?.error?.message ?? "Image generation failed", usage);
+  }} catch (error) { throw error instanceof ProviderStreamError ? error : new ProviderStreamError((error as Error).message, usage); }
+  if (!completed) throw new ProviderStreamError("Image stream ended before completion", usage);
   if (!image?.result) throw new Error("Image provider completed without image data");
   res.json({ created, data: [{ b64_json: image.result, ...(image.revised_prompt ? { revised_prompt: image.revised_prompt } : {}) }], output_format: image.output_format ?? "png", quality: image.quality, size: image.size, usage: publicUsage(usage) });
   return { usage };
@@ -101,24 +113,24 @@ async function streamImageResponse(upstream: globalThis.Response, res: Response)
   res.status(200);res.setHeader("content-type", "text/event-stream; charset=utf-8");res.setHeader("cache-control", "no-cache");res.flushHeaders();
   let image: any;
   let usage = emptyUsage();
-  for await (const event of events(upstream.body)) {
+  let completed = false;
+  try { for await (const event of parseSseJsonEvents(upstream.body)) {
+    if (event.response?.usage) usage = usageFrom(event.response.usage);
     if (event.type === "response.image_generation_call.partial_image") {
       const b64 = event.b64_json ?? event.partial_image_b64 ?? event.partial_image;
       if (b64) writeEvent(res, "image_generation.partial_image", { type: "image_generation.partial_image", b64_json: b64, partial_image_index: event.partial_image_index ?? 0 });
     } else if (event.type === "response.output_item.done" && event.item?.type === "image_generation_call") image = event.item;
     else if (event.type === "response.completed") {
+      completed = true;
       usage = usageFrom(event.response?.usage);
       if (!image?.result) throw new Error("Image provider completed without image data");
       writeEvent(res, "image_generation.completed", { type: "image_generation.completed", b64_json: image.result, ...(image.revised_prompt ? { revised_prompt: image.revised_prompt } : {}), usage: publicUsage(usage) });
-    } else if (event.type === "error" || event.type === "response.failed") throw new Error(event.error?.message ?? event.response?.error?.message ?? "Image generation failed");
-  }
+    } else if (event.type === "error" || event.type === "response.failed") throw new ProviderStreamError(event.error?.message ?? event.response?.error?.message ?? "Image generation failed", usage);
+  }} catch (error) { throw error instanceof ProviderStreamError ? error : new ProviderStreamError((error as Error).message, usage); }
+  if (!completed) throw new ProviderStreamError("Image stream ended before completion", usage);
+  res.write("data: [DONE]\n\n");
   res.end();
   return { usage };
-}
-
-async function* events(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
-  const reader=body.getReader(),decoder=new TextDecoder();let buffer="";
-  try{while(true){const{done,value}=await reader.read();buffer+=decoder.decode(value,{stream:!done});const frames=buffer.split(/\r?\n\r?\n/);buffer=frames.pop()??"";for(const frame of frames){const data=frame.split(/\r?\n/).filter(line=>line.startsWith("data:")).map(line=>line.slice(5).trimStart()).join("\n");if(!data||data==="[DONE]")continue;try{yield JSON.parse(data);}catch{}}if(done)break;}}finally{reader.releaseLock();}
 }
 
 function writeEvent(res: Response, name: string, data: unknown): void { res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`); }

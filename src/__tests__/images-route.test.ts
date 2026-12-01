@@ -42,8 +42,11 @@ describe("images generations route",()=>{
     expect(text).toContain("event: image_generation.completed");
     expect(text).toContain('"b64_json":"FINAL"');
     expect(text).toContain('"total_tokens":3');
+    expect(text).toContain("data: [DONE]");
   });
 
   it("rejects missing prompts without calling a provider",async()=>{const forward=vi.fn();const res=await request({getOpenAIAccount:()=>account,forwardOpenAI:forward},{prompt:""});expect(res.status).toBe(400);expect(await res.json()).toMatchObject({error:{type:"invalid_request_error"}});expect(forward).not.toHaveBeenCalled();});
   it("returns a clear capability error when no OpenAI subscription exists",async()=>{const res=await request({getOpenAIAccount:()=>null},{prompt:"a blue square"});expect(res.status).toBe(501);expect(await res.json()).toMatchObject({error:{type:"unsupported_capability",code:"image_generation_unavailable"}});});
+  it("terminates midstream provider failures with an error and DONE",async()=>{const onUsage=vi.fn();const forward=async()=>new Response('data: {"type":"response.in_progress","response":{"usage":{"input_tokens":5,"output_tokens":1}}}\n\ndata: {"type":"error","error":{"message":"image failed"}}\n\n',{headers:{"content-type":"text/event-stream"}});const res=await request({getOpenAIAccount:()=>account,forwardOpenAI:forward,onUsage},{prompt:"a blue square",stream:true});const text=await res.text();expect(text).toContain("event: error");expect(text).toContain("image failed");expect(text).toContain("data: [DONE]");expect(onUsage).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({statusCode:502,usage:{inputTokens:5,outputTokens:1}}));});
+  it("turns truncated image streams into an error event",async()=>{const forward=async()=>new Response('data: {"type":"response.in_progress"}\n\n',{headers:{"content-type":"text/event-stream"}});const res=await request({getOpenAIAccount:()=>account,forwardOpenAI:forward},{prompt:"a blue square",stream:true});const text=await res.text();expect(text).toContain("ended before completion");expect(text).toContain("data: [DONE]");});
 });

@@ -4,6 +4,10 @@ import type { OpenAIResponseCompleted,OpenAIResponsesRequest } from "./openai-re
 import type { ChatCompletion,ChatCompletionRequest,ChatContentPart,ChatMessage } from "./chat-completions-types.js";
 export const CLAUDE_SUBSCRIPTION_SYSTEM="You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 const DATA_IMAGE=/^data:(image\/(?:jpeg|png|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const ROLES=new Set(["system","developer","user","assistant","tool"]);
+const MAX_IMAGE_BYTES=20*1024*1024;
+function validBase64(value:string):boolean{if(value.length%4!==0)return false;try{const bytes=Buffer.from(value,"base64");return bytes.length<=MAX_IMAGE_BYTES&&bytes.toString("base64")===value;}catch{return false;}}
+function safePublicImageUrl(value:string):boolean{try{const url=new URL(value);if(!["http:","https:"].includes(url.protocol)||!url.hostname||url.username||url.password)return false;const host=url.hostname.replace(/^\[|\]$/g,"").toLowerCase();if(host==="localhost"||host.endsWith(".localhost")||host.endsWith(".local")||host==="::1"||host.startsWith("fc")||host.startsWith("fd")||host.startsWith("fe80:"))return false;const parts=host.split(".").map(Number);if(parts.length===4&&parts.every(Number.isInteger)){const[a,b]=parts;if(a===0||a===10||a===127||a>=224||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168))return false;}return true;}catch{return false;}}
 function textContent(content:ChatMessage["content"]):string{return typeof content==="string"?content:(content??[]).filter(p=>p.type==="text").map(p=>p.text).join("");}
 function anthropicContent(parts:ChatContentPart[]):any[]{return parts.map(part=>{
  if(part.type==="text")return{type:"text",text:part.text};
@@ -15,8 +19,14 @@ function responsesContent(message:ChatMessage):any[]{
 }
 export function validateChatCompletionRequest(req:ChatCompletionRequest):string|null{
  if(!req||typeof req.model!=="string"||!Array.isArray(req.messages))return"model and messages are required";
+ if(req.messages.length===0)return"messages must contain at least one message";
  if(req.n!==undefined&&req.n!==1)return"Only n=1 is supported";
  for(const message of req.messages){
+  if(!message||typeof message!=="object")return"Each message must be an object";
+  if(!ROLES.has(message.role))return"Each message role must be system, developer, user, assistant, or tool";
+  if(message.content!==null&&typeof message.content!=="string"&&!Array.isArray(message.content))return"Message content must be a string, array, or null";
+  if(Array.isArray(message.content)&&(message.role==="system"||message.role==="developer"||message.role==="tool"))return`${message.role} message content must be a string or null`;
+  if(message.tool_calls!==undefined&&(!Array.isArray(message.tool_calls)||message.tool_calls.some(call=>!call||call.type!=="function"||typeof call.id!=="string"||typeof call.function?.name!=="string"||typeof call.function?.arguments!=="string")))return"tool_calls must contain valid function calls";
   if(!Array.isArray(message.content))continue;
   for(const part of message.content){
    if(!part||typeof part!=="object"||!("type" in part))return"Each content part must be a text or image_url object";
@@ -24,8 +34,8 @@ export function validateChatCompletionRequest(req:ChatCompletionRequest):string|
    if(part.type!=="image_url"||typeof part.image_url?.url!=="string")return"Each content part must be text or image_url";
    if(message.role!=="user")return"Image content parts are only supported in user messages";
    const url=part.image_url.url;
-   if(url.startsWith("data:")){if(!DATA_IMAGE.test(url))return"Image data URL must contain a supported media type and valid base64 data";}
-   else if(!/^https?:\/\//i.test(url))return"Image URL must use http, https, or base64 data URL";
+   if(url.startsWith("data:")){const match=DATA_IMAGE.exec(url);if(!match||!validBase64(match[2]))return"Image data URL must contain a supported media type and valid base64 data";}
+   else if(!safePublicImageUrl(url))return"Image URL must use safe public http; accepted schemes are http, https, or base64 data URL";
   }
  }
  return null;
