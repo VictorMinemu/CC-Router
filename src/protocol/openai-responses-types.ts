@@ -10,6 +10,12 @@ export interface OpenAIOutputText {
   text: string;
 }
 
+export interface OpenAIInputImage {
+  type: "input_image";
+  image_url: string;
+  detail?: "auto" | "low" | "high";
+}
+
 export interface OpenAIRefusal {
   type: "refusal";
   refusal: string;
@@ -29,7 +35,7 @@ export interface OpenAIFunctionCallOutput {
   output: string;
 }
 
-export type OpenAIInputContent = OpenAIInputText | OpenAIOutputText;
+export type OpenAIInputContent = OpenAIInputText | OpenAIInputImage | OpenAIOutputText;
 
 export interface OpenAIInputMessage {
   role: OpenAIInputRole;

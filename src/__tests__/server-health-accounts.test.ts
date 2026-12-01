@@ -114,6 +114,7 @@ describe("createOperationalStatus", () => {
         messages: "/v1/messages",
         responses: "/v1/responses",
         models: "/v1/models",
+        images: "/v1/images/generations",
       },
       routing: {
         anthropicDefaultModel: "claude-sonnet-4-6",
@@ -127,6 +128,7 @@ describe("createOperationalStatus", () => {
         crossProviderMessages: true,
         dynamicModels: true,
         accountManagement: true,
+        imageGeneration: true,
       },
     });
 

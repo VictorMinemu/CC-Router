@@ -1,4 +1,7 @@
-export interface ChatMessage { role:"system"|"developer"|"user"|"assistant"|"tool"; content:string|null; tool_call_id?:string; tool_calls?:Array<{id:string;type:"function";function:{name:string;arguments:string}}>; }
+export interface ChatTextPart { type:"text"; text:string; }
+export interface ChatImagePart { type:"image_url"; image_url:{url:string;detail?:"auto"|"low"|"high"}; }
+export type ChatContentPart = ChatTextPart | ChatImagePart;
+export interface ChatMessage { role:"system"|"developer"|"user"|"assistant"|"tool"; content:string|ChatContentPart[]|null; tool_call_id?:string; tool_calls?:Array<{id:string;type:"function";function:{name:string;arguments:string}}>; }
 export interface ChatTool { type:"function"; function:{name:string;description?:string;parameters:Record<string,unknown>}; }
 export interface ChatCompletionRequest {
   model:string;

@@ -9,6 +9,12 @@
 
 - OpenAI-compatible `POST /v1/chat/completions` routed by model to Claude Max
   or ChatGPT/Codex subscriptions, including SSE streaming and function tools.
+- Multimodal image inputs for Claude and OpenAI Chat Completions using remote
+  URLs or supported base64 data URLs.
+- OpenAI-compatible `POST /v1/images/generations` backed by the connected
+  ChatGPT/Codex subscription, including Image API SSE streaming.
+- Opt-in live subscription smoke suite (`npm run test:live`) for text,
+  streaming, tools, and optional image generation.
 - OpenRouter-style provider-prefixed model ids through `GET /v1/models`.
 - Individual API keys with token quotas over 5-hour, 7-day and 30-day windows,
   managed with `cc-router keys`.

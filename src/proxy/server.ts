@@ -25,6 +25,7 @@ import { mountResponsesRoutes } from "./responses-server.js";
 import { mountMessagesCrossProviderRoute } from "./messages-cross-route.js";
 import { mountModelsRoute } from "./models-server.js";
 import { mountChatCompletionsRoute } from "./chat-completions-route.js";
+import { mountImagesRoute } from "./images-route.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
 
@@ -75,6 +76,7 @@ export interface OperationalStatus {
     messages: string;
     responses: string;
     models: string;
+    images: string;
   };
   routing: {
     anthropicDefaultModel?: string;
@@ -88,6 +90,7 @@ export interface OperationalStatus {
     crossProviderMessages: boolean;
     dynamicModels: boolean;
     accountManagement: boolean;
+    imageGeneration: boolean;
   };
 }
 
@@ -123,6 +126,7 @@ export function createOperationalStatus(opts: {
       messages: "/v1/messages",
       responses: "/v1/responses",
       models: "/v1/models",
+      images: "/v1/images/generations",
     },
     routing: {
       anthropicDefaultModel: modelRouting.anthropicDefaultModel,
@@ -136,6 +140,7 @@ export function createOperationalStatus(opts: {
       crossProviderMessages: openAIAccounts.length > 0,
       dynamicModels: true,
       accountManagement: true,
+      imageGeneration: openAIAccounts.length > 0,
     },
   };
 }
@@ -614,6 +619,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   });
 
   mountResponsesRoutes(app, {
+    getOpenAIAccount: pickOpenAIAccount,
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    modelRouting,
+    onUsage: recordOpenAIUsage,
+  });
+
+  mountImagesRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
