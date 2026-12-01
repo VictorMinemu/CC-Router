@@ -42,7 +42,7 @@ export interface OpenAIInputFile {
   file_url?: string;
 }
 
-export type OpenAIInputContent = OpenAIInputText | OpenAIInputImage | OpenAIOutputText;
+export type OpenAIInputContent = OpenAIInputText | OpenAIInputImage | OpenAIOutputText | OpenAIInputFile;
 
 export interface OpenAIInputMessage {
   role: OpenAIInputRole;

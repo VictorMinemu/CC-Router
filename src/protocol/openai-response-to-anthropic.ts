@@ -1,5 +1,6 @@
 import type { OpenAIResponseCompleted } from "./openai-responses-types.js";
 import { OpenAIProtocolError, parseOpenAIFunctionArguments } from "./openai-function-call.js";
+import { anthropicUsage, incompleteStopReason } from "./anthropic-compat.js";
 
 export type AnthropicResponseContentBlock =
   | { type: "text"; text: string }
@@ -11,17 +12,15 @@ export interface AnthropicMessageResponse {
   role: "assistant";
   model: string;
   content: AnthropicResponseContentBlock[];
-  stop_reason: "end_turn" | "tool_use" | "refusal";
+  stop_reason: "end_turn" | "tool_use" | "refusal" | "max_tokens";
   stop_sequence: null;
-  usage: {
-    input_tokens: number;
-    output_tokens: number;
-  };
+  usage: ReturnType<typeof anthropicUsage>;
 }
 
 export function openAIResponseToAnthropicMessage(response: OpenAIResponseCompleted): AnthropicMessageResponse {
   const content: AnthropicResponseContentBlock[] = [];
   let sawRefusal = false;
+  const incomplete = response.status === "incomplete";
 
   for (const item of response.output ?? []) {
     if (item.type === "message") {
@@ -41,12 +40,15 @@ export function openAIResponseToAnthropicMessage(response: OpenAIResponseComplet
       throw new OpenAIProtocolError("Invalid OpenAI function call metadata");
     }
 
-    content.push({
-      type: "tool_use",
-      id: item.call_id,
-      name: item.name,
-      input: parseOpenAIFunctionArguments(item.arguments),
-    });
+    let input: unknown;
+    try {
+      input = parseOpenAIFunctionArguments(item.arguments);
+    } catch (error) {
+      // A call cut off by the token limit has partial arguments: drop it, the stop reason says why.
+      if (incomplete) continue;
+      throw error;
+    }
+    content.push({ type: "tool_use", id: item.call_id, name: item.name, input });
   }
 
   return {
@@ -55,15 +57,14 @@ export function openAIResponseToAnthropicMessage(response: OpenAIResponseComplet
     role: "assistant",
     model: response.model ?? "",
     content,
-    stop_reason: content.some(block => block.type === "tool_use")
-      ? "tool_use"
-      : sawRefusal
-        ? "refusal"
-        : "end_turn",
+    stop_reason: incomplete
+      ? incompleteStopReason(response.incomplete_details?.reason)
+      : content.some(block => block.type === "tool_use")
+        ? "tool_use"
+        : sawRefusal
+          ? "refusal"
+          : "end_turn",
     stop_sequence: null,
-    usage: {
-      input_tokens: response.usage?.input_tokens ?? 0,
-      output_tokens: response.usage?.output_tokens ?? 0,
-    },
+    usage: anthropicUsage(response.usage),
   };
 }

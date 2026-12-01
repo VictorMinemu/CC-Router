@@ -910,7 +910,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         logError("proxy", 503, err.message);
         res.status(503).json({
           type: "error",
-          error: { type: "no_accounts", message: err.message },
+          error: {
+            type: "overloaded_error",
+            message: `No Claude account is available (${err.message}). Add one with: cc-router accounts login. For an OpenAI model, use an id from GET /v1/models, e.g. openai/<model>.`,
+          },
         });
         return;
       }

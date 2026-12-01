@@ -79,8 +79,8 @@ describe("model resolution", () => {
     });
     expect(await c.resolve("gpt-6.1-sol")).toMatchObject({ ok: true, provider: "openai_subscription", verified: true });
     expect(await c.resolve("codex")).toMatchObject({ ok: true, provider: "openai_subscription", upstreamModel: "gpt-6.1-sol" });
-    // Not an OpenAI model either: still handed to Claude unchecked.
-    expect(await c.resolve("claude-sonnet-5-5")).toMatchObject({ ok: true, provider: "anthropic_subscription", verified: false });
+    // No Claude account connected: a Claude id cannot be served.
+    expect(await c.resolve("claude-sonnet-5-5")).toMatchObject({ ok: false, status: 404, code: "model_not_found" });
   });
 
   it("rejects unknown models with suggestions", async () => {

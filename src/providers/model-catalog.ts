@@ -204,6 +204,9 @@ export class ModelCatalog {
     const match = snapshot.models.get(upstreamModel);
     if (match) return found(match);
     if (!snapshot.ok) {
+      // No account of that provider at all: nothing could serve the model.
+      const accounts = provider === "anthropic_subscription" ? this.opts.getAnthropicAccounts() : this.opts.getOpenAIAccounts();
+      if (accounts.length === 0) return notFound(requested, await this.publicIds(), "model");
       // The catalog is unreachable; the provider itself will judge the id.
       const prefix = provider === "anthropic_subscription" ? "anthropic" : "openai";
       return { ok: true, provider, publicId: `${prefix}/${upstreamModel}`, upstreamModel, verified: false };

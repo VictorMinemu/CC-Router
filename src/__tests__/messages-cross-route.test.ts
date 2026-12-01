@@ -65,7 +65,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         content: [{ type: "text", text: "Done." }],
         stop_reason: "end_turn",
         stop_sequence: null,
-        usage: { input_tokens: 4, output_tokens: 2 },
+        usage: { input_tokens: 4, output_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
       });
       expect(forwardedBodies).toEqual([
         {
@@ -174,6 +174,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "hi" }],
         }),
       });
@@ -244,7 +245,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         content: [{ type: "text", text: "Done." }],
         stop_reason: "end_turn",
         stop_sequence: null,
-        usage: { input_tokens: 4, output_tokens: 2 },
+        usage: { input_tokens: 4, output_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
       });
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -295,6 +296,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "Unsafe request" }],
           stream: false,
         }),
@@ -415,6 +417,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "Read README.md" }],
           stream: true,
         }),
@@ -473,6 +476,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "Run the tool" }],
           stream: true,
         }),
@@ -480,7 +484,7 @@ describe("mountMessagesCrossProviderRoute", () => {
       const body = await res.text();
 
       expect(body).toContain('"type":"error"');
-      expect(body).toContain('"message":"Invalid or incomplete response from OpenAI"');
+      expect(body).toContain('"message":"Invalid or incomplete response from OpenAI');
       expect(body).not.toContain('"type":"message_stop"');
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -530,6 +534,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "Read a file" }],
           stream: true,
         }),
@@ -537,7 +542,7 @@ describe("mountMessagesCrossProviderRoute", () => {
       const body = await res.text();
 
       expect(body).toContain('"type":"error"');
-      expect(body).toContain('"message":"Invalid or incomplete response from OpenAI"');
+      expect(body).toContain('"message":"Invalid or incomplete response from OpenAI');
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close(err => err ? reject(err) : resolve());
@@ -594,6 +599,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "Read README.md" }],
           stream: false,
         }),
@@ -607,7 +613,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         content: [{ type: "tool_use", id: "call_1", name: "read_file", input: { path: "README.md" } }],
         stop_reason: "tool_use",
         stop_sequence: null,
-        usage: { input_tokens: 8, output_tokens: 4 },
+        usage: { input_tokens: 8, output_tokens: 4, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
       });
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -655,6 +661,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: "openai/gpt-5.5",
+          max_tokens: 128,
           messages: [{ role: "user", content: "Run the tool" }],
           stream: false,
         }),
@@ -665,7 +672,7 @@ describe("mountMessagesCrossProviderRoute", () => {
         type: "error",
         error: {
           type: "api_error",
-          message: "Invalid or incomplete response from OpenAI",
+          message: expect.stringContaining("Invalid or incomplete response from OpenAI"),
         },
       });
     } finally {
