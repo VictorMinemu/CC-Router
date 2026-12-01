@@ -35,11 +35,13 @@ function degrade(reason: string, onError?: (e: Error) => void): KeysSubsystem {
 
 export function createKeysSubsystem(opts: BootstrapOptions): KeysSubsystem {
   const now = opts.now ?? Date.now;
-  let db: DatabaseSync;
+  let db: DatabaseSync | undefined;
   try {
     db = openDatabase(opts.dbPath);
     runMigrations(db);
   } catch (e) {
+    // Release the handle: on Windows an open handle keeps the file locked.
+    try { db?.close(); } catch { /* already closed */ }
     return degrade(`keys storage unavailable: ${(e as Error).message}`, opts.onError);
   }
 

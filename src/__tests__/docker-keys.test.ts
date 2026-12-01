@@ -2,8 +2,9 @@ import { readFileSync } from "fs";
 import { describe, expect, it } from "vitest";
 import { dockerKeysArgs } from "../cli/cmd-docker.js";
 
-const compose = readFileSync(new URL("../../docker-compose.yml", import.meta.url), "utf8");
-const dockerfile = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8");
+// Windows checkouts may use CRLF line endings.
+const compose = readFileSync(new URL("../../docker-compose.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const dockerfile = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
 describe("Docker keeps the API key database", () => {
   it("stores the database on a named volume in compose", () => {
