@@ -39,4 +39,19 @@ describe("createOpenAIAccountPicker", () => {
     const pick = createOpenAIAccountPicker([]);
     expect(pick()).toBeNull();
   });
+
+  it("skips accounts that need a new login while another can serve, and counts requests", () => {
+    const dead = { id: "dead", provider: "openai_subscription" as const, accessToken: "a", refreshToken: "r", expiresAt: 1, enabled: true, needsLogin: true };
+    const ok = { id: "ok", provider: "openai_subscription" as const, accessToken: "a", refreshToken: "r", expiresAt: 1, enabled: true };
+    const pick = createOpenAIAccountPicker([dead, ok]);
+
+    expect(pick()?.id).toBe("ok");
+    expect(pick()?.id).toBe("ok");
+    expect((ok as { requestCount?: number }).requestCount).toBe(2);
+  });
+
+  it("still returns a dead account when it is the only one, so the error reaches the caller", () => {
+    const dead = { id: "dead", provider: "openai_subscription" as const, accessToken: "a", refreshToken: "r", expiresAt: 1, enabled: true, needsLogin: true };
+    expect(createOpenAIAccountPicker([dead])()?.id).toBe("dead");
+  });
 });

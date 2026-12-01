@@ -1,3 +1,31 @@
+## Unreleased
+
+### Added
+
+- `cc-router accounts login`: sign in to a Claude account with a code. Open the link
+  on any device and paste the code back, so it works over SSH on a server. The router
+  gets its own login instead of sharing Claude Code's.
+- `--id <id>` on `accounts login` and `accounts login-openai` re-authenticates an
+  existing account and keeps its settings.
+- The proxy reloads `accounts.json` within a few seconds. Accounts added, removed or
+  re-authenticated with the CLI apply without a restart.
+- `accounts list` and `/cc-router/health` show `needs login` with the command that
+  fixes it, and the last refresh error.
+
+### Fixed
+
+- **OpenAI accounts stopped working once their first access token expired.** The
+  refresh request was missing `client_id`, so OpenAI rejected every refresh.
+- **Removed accounts came back, and new or re-authenticated accounts were lost.** The
+  proxy wrote its in-memory account list over `accounts.json` on every Claude token
+  refresh, on shutdown and before an auto-update. Each write now updates one record
+  only, and a record removed from disk is never recreated.
+- A malformed `accounts.json` no longer empties the running pool. The proxy keeps its
+  current accounts and logs the error.
+- An OpenAI account whose refresh token is rejected is skipped while another account
+  can serve, instead of failing its share of requests.
+- OpenAI accounts now report request counts in `accounts list` and the health endpoint.
+
 ## 0.7.0 (2026-12-01)
 
 ### Breaking

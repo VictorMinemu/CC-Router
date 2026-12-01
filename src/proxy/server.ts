@@ -6,21 +6,22 @@ import type { IncomingMessage } from "http";
 import type { Socket } from "net";
 import type { Request } from "express";
 import { TokenPool, EmptyPoolError } from "./token-pool.js";
-import { needsRefresh, refreshAccountToken, saveAccounts, startRefreshLoop } from "./token-refresher.js";
-import { loadAccounts, loadOpenAIAccounts, saveOpenAIAccounts, accountsFileExists, readAccountsFromPath, readConfig, writeConfig, serialize, getProxyRequestTimeoutMs, migrateLegacyAccountProviders, setProviderAccountsEnabled } from "../config/manager.js";
+import { needsRefresh, refreshAccountToken, refreshAndPersist, persistAccountTokens, persistAccountSettings, startRefreshLoop, reloginHint } from "./token-refresher.js";
+import { startAccountSync } from "./account-sync.js";
+import { loadAccounts, loadOpenAIAccounts, accountsFileExists, readAccountsFromPath, readConfig, writeConfig, getProxyRequestTimeoutMs, migrateLegacyAccountProviders, setProviderAccountsEnabled, upsertAccountRecord, removeAccountRecordById } from "../config/manager.js";
 import { checkForUpdate, performUpdate, restartSelf } from "../utils/self-update.js";
 import { trackEvent, startHeartbeat } from "../utils/telemetry.js";
 import { loadTelemetryState } from "../config/telemetry.js";
 import { logRoute, logError, logStartup } from "./logger.js";
 import { stats } from "./stats.js";
 import type { LogEntry } from "./stats.js";
-import { DB_PATH, PROXY_PORT, LITELLM_URL } from "../config/paths.js";
+import { ACCOUNTS_PATH, DB_PATH, PROXY_PORT, LITELLM_URL } from "../config/paths.js";
 import { createKeysSubsystem } from "../keys/bootstrap.js";
 import { createKeyAuthMiddleware } from "./auth-middleware.js";
 import { writePid, removePid } from "../daemon/pid.js";
 import type { Account, AccountRateLimits, AccountRecord } from "./types.js";
 import { createOpenAIAccountPicker } from "../providers/openai/account-pool.js";
-import { prepareOpenAIAccountForRequest, startOpenAIRefreshLoop } from "../providers/openai/token-refresher.js";
+import { prepareOpenAIAccountForRequest, persistOpenAIAccountTokens, startOpenAIRefreshLoop } from "../providers/openai/token-refresher.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import { mountResponsesRoutes } from "./responses-server.js";
 import { mountMessagesCrossProviderRoute } from "./messages-cross-route.js";
@@ -65,6 +66,10 @@ export interface HealthAccountView {
   rateLimits?: AccountRateLimits;
   sessionLimitPercent?: number;
   weeklyLimitPercent?: number;
+  /** The refresh token was rejected; the account needs a new login. */
+  needsLogin?: boolean;
+  /** Last refresh failure, with the command that fixes it when one does. */
+  lastError?: string;
 }
 
 export interface OperationalStatus {
@@ -175,6 +180,8 @@ function publicAnthropicAccountView(a: Account): HealthAccountView {
     lastUsedMs: a.lastUsed,
     lastRefreshMs: a.lastRefresh,
     rateLimits: a.rateLimits,
+    needsLogin: a.needsLogin === true,
+    ...(a.lastError ? { lastError: a.lastError } : {}),
   };
 }
 
@@ -184,13 +191,16 @@ function publicOpenAIAccountView(a: OpenAISubscriptionAccount): HealthAccountVie
     id: a.id,
     provider: "openai_subscription",
     enabled: a.enabled !== false,
-    healthy: a.enabled !== false && expiresInMs > 0,
+    // An expired access token is fine while it can still be refreshed.
+    healthy: a.enabled !== false && a.healthy !== false && a.needsLogin !== true,
     busy: false,
-    requestCount: 0,
+    requestCount: a.requestCount ?? 0,
     errorCount: 0,
     expiresInMs,
-    lastUsedMs: 0,
-    lastRefreshMs: 0,
+    lastUsedMs: a.lastUsed ?? 0,
+    lastRefreshMs: a.lastRefresh ?? 0,
+    needsLogin: a.needsLogin === true,
+    ...(a.lastError ? { lastError: a.lastError } : {}),
   };
 }
 
@@ -296,8 +306,21 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     stats.addLog({ ts: Date.now(), accountId: a.id, model: "-", type: "route", details: msg });
   };
 
-  startRefreshLoop(accounts);
-  startOpenAIRefreshLoop(openAIAccounts, saveOpenAIAccounts);
+  // Every write goes to this file, one record at a time, and the proxy reloads
+  // it when the CLI changes it — so it is never overwritten from memory.
+  const accountsFile = accountsPath ?? ACCOUNTS_PATH;
+  const persistOpenAIAccount = (account: OpenAISubscriptionAccount) => { persistOpenAIAccountTokens(account, accountsFile); };
+  startRefreshLoop(accounts, accountsFile);
+  startOpenAIRefreshLoop(openAIAccounts, persistOpenAIAccount);
+  startAccountSync({ pool, openAIAccounts, path: accountsFile }, (change) => {
+    const parts = [
+      change.added.length ? `added ${change.added.join(", ")}` : "",
+      change.removed.length ? `removed ${change.removed.join(", ")}` : "",
+      change.reauthenticated.length ? `new login for ${change.reauthenticated.join(", ")}` : "",
+    ].filter(Boolean).join("; ");
+    console.log(chalk.cyan(`[accounts] accounts.json reloaded — ${parts}`));
+    stats.addLog({ ts: Date.now(), accountId: "accounts", model: "-", type: "route", details: `accounts.json reloaded — ${parts}` });
+  });
 
   const app = express();
   const proxyRequestTimeoutMs = getProxyRequestTimeoutMs();
@@ -437,9 +460,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
    * the disk write fails — so a ENOSPC / EACCES doesn't leave the server
    * silently out of sync with accounts.json.
    */
-  const tryPersist = (rollback: () => void): { ok: true } | { ok: false; message: string } => {
+  const tryPersist = (write: () => void, rollback: () => void): { ok: true } | { ok: false; message: string } => {
     try {
-      saveAccounts(pool.getAll());
+      write();
       return { ok: true };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -494,6 +517,8 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     }
 
     const result = tryPersist(() => {
+      persistAccountSettings(updated, accountsFile);
+    }, () => {
       pool.updateAccount(id, prev);
     });
     if (!result.ok) {
@@ -542,6 +567,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     }
 
     const result = tryPersist(() => {
+      upsertAccountRecord({ ...record, provider: "anthropic_subscription" }, accountsFile);
+      added.diskRefreshToken = record.refreshToken;
+    }, () => {
       pool.removeAccount(record.id);
     });
     if (!result.ok) {
@@ -565,8 +593,6 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       res.status(404).json({ error: `Account "${id}" not found` });
       return;
     }
-    // Snapshot for rollback. serialize() gives us a persistable AccountRecord.
-    const snapshot = serialize([existing])[0];
     const removed = pool.removeAccount(id);
     if (!removed) {
       res.status(404).json({ error: `Account "${id}" not found` });
@@ -574,7 +600,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     }
 
     const result = tryPersist(() => {
-      pool.addAccount(snapshot);
+      removeAccountRecordById(id, accountsFile, "anthropic_subscription");
+    }, () => {
+      pool.getAll().push(existing);
     });
     if (!result.ok) {
       res.status(500).json({ error: `Failed to persist accounts.json: ${result.message}` });
@@ -585,19 +613,14 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
 
   app.use("/cc-router/accounts", accountsRouter);
 
-  const prepareAnthropicAccount = async (account: Account): Promise<boolean> => {
-    if (!needsRefresh(account)) return true;
-    const ready = await refreshAccountToken(account);
-    if (ready) saveAccounts(pool.getAll());
-    return ready;
-  };
+  const prepareAnthropicAccount = (account: Account): Promise<boolean> => refreshAndPersist(account, accountsFile);
 
   // One live catalog: /v1/models lists it and every gateway route checks model ids against it.
   const catalog = new ModelCatalog({
     getAnthropicAccounts: () => pool.getAll(),
     getOpenAIAccounts: () => openAIAccounts,
     prepareAnthropicAccount,
-    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, persistOpenAIAccount),
     getModelRouting: () => modelRouting,
   });
 
@@ -613,7 +636,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       Object.assign(modelRouting, next);
       writeConfig({ ...readConfig(), modelRouting: next });
     },
-    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, persistOpenAIAccount),
   });
 
   /**
@@ -628,7 +651,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       account.errorCount++;
       logError(account.id, 401, "Token invalid — scheduling background refresh");
       refreshAccountToken(account).then(ok => {
-        if (ok) saveAccounts(pool.getAll());
+        if (ok) persistAccountTokens(account, accountsFile);
       }).catch(console.error);
       return "token invalid";
     }
@@ -685,7 +708,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     },
     getOpenAIAccount: pickOpenAIAccount,
     prepareAnthropicAccount,
-    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, persistOpenAIAccount),
     modelRouting,
     catalog,
     onUsage: recordGatewayUsage,
@@ -698,7 +721,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
 
   mountResponsesRoutes(app, {
     getOpenAIAccount: pickOpenAIAccount,
-    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, persistOpenAIAccount),
     modelRouting,
     catalog,
     onUsage: recordGatewayUsage,
@@ -706,7 +729,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
 
   mountImagesRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
-    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, persistOpenAIAccount),
     modelRouting,
     catalog,
     onUsage: recordGatewayUsage,
@@ -714,7 +737,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
 
   mountMessagesCrossProviderRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
-    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, persistOpenAIAccount),
     modelRouting,
     catalog,
     onUsage: recordGatewayUsage,
@@ -890,16 +913,17 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
 
     // Synchronous refresh if token expires within the buffer window
     if (needsRefresh(account)) {
-      const ok = await refreshAccountToken(account);
-      if (ok) saveAccounts(pool.getAll());
+      const ok = await refreshAndPersist(account, accountsFile);
       if (!ok) {
         stats.totalErrors++;
-        logError(account.id, 401, "Token refresh failed");
+        logError(account.id, 401, account.lastError ?? "Token refresh failed");
         res.status(401).json({
           type: "error",
           error: {
             type: "authentication_error",
-            message: "Anthropic subscription token refresh failed",
+            message: account.needsLogin
+              ? `Claude account "${account.id}" needs a new login (${reloginHint(account.id)})`
+              : "Anthropic subscription token refresh failed",
           },
         });
         return;
@@ -944,7 +968,8 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   const shutdown = () => {
     console.log(chalk.yellow("\nShutting down — saving tokens..."));
     keys.shutdown();
-    saveAccounts(pool.getAll());
+    // Nothing to save: every token change was written when it happened.
+    // Writing the in-memory list here used to undo CLI edits made while running.
     if (process.env["CC_ROUTER_DAEMON"] === "1") {
       removePid();
     }
@@ -967,7 +992,6 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         const ok = await performUpdate(check.latest);
         if (ok) {
           console.log(chalk.green("[auto-update] Restarting with new version..."));
-          saveAccounts(pool.getAll());
           restartSelf();
         }
       } catch (err) {

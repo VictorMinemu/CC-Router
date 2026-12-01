@@ -48,6 +48,15 @@ export interface Account {
   /** Cap for the 7-day window utilization (0–100). Account is skipped once
    *  rateLimits.sevenDayUtil * 100 >= this value. Default: 100 (no cap). */
   weeklyLimitPercent: number;
+  /** The refresh token was rejected (revoked or already used). Only a new login fixes it. */
+  needsLogin?: boolean;
+  /** Last token refresh failure, shown by `accounts list` and /cc-router/health. */
+  lastError?: string;
+  /**
+   * Refresh token as last read from or written to accounts.json. When the file
+   * holds a different one, the account was re-authenticated outside the proxy.
+   */
+  diskRefreshToken?: string;
 }
 
 export interface RefreshResponse {

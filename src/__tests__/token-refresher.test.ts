@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { needsRefresh, refreshAccountToken } from "../proxy/token-refresher.js";
+import { needsRefresh, refreshAccountToken, refreshAndPersist } from "../proxy/token-refresher.js";
 import type { Account } from "../proxy/types.js";
 
 function makeAccount(expiresAt: number): Account {
@@ -116,6 +116,46 @@ describe("refreshAccountToken", () => {
 
     expect(result).toBe(false);
     expect(account.consecutiveErrors).toBe(1);
+  });
+
+  it("flags a rejected refresh token as needing a new login", async () => {
+    const account = makeAccount(Date.now() + 5 * 60 * 1000);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      text: async () => JSON.stringify({ error: "invalid_grant", error_description: "Refresh token not found or invalid" }),
+    } as Response);
+
+    await refreshAccountToken(account);
+
+    expect(account.needsLogin).toBe(true);
+    expect(account.lastError).toContain("cc-router accounts login --id test-account");
+  });
+
+  it("does not call the token endpoint again for an account that needs a new login", async () => {
+    const account = { ...makeAccount(Date.now() - 1_000), needsLogin: true };
+
+    expect(await refreshAndPersist(account)).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("does not ask for a new login on a transient server error", async () => {
+    const account = makeAccount(Date.now() + 5 * 60 * 1000);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      text: async () => "unavailable",
+    } as Response);
+
+    await refreshAccountToken(account);
+
+    expect(account.healthy).toBe(false);
+    expect(account.needsLogin).toBe(false);
+    expect(account.lastError).toContain("HTTP 503");
   });
 
   it("marks account unhealthy immediately when OAuth refresh is rejected", async () => {
