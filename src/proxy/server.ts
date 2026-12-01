@@ -1,5 +1,6 @@
 import express from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
+import { existsSync } from "fs";
 import { ServerResponse } from "http";
 import type { IncomingMessage } from "http";
 import type { Socket } from "net";
@@ -304,6 +305,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   // The /cc-router/health endpoint is always exempt so monitoring and PM2
   // healthchecks keep working.
   const { proxySecret } = initialConfig;
+  // If the keys database already existed, keys may be issued: a store that
+  // fails to open must not silently turn the proxy into an open relay.
+  const keysStoreExisted = existsSync(DB_PATH);
   const keys = createKeysSubsystem({
     dbPath: DB_PATH,
     legacySecret: proxySecret,
@@ -311,8 +315,15 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   });
   if (keys.degraded) {
     console.warn(chalk.yellow(`⚠ ${keys.degradedReason} — running without key quotas`));
+    if (keysStoreExisted) {
+      console.warn(chalk.red("⚠ Existing API key store could not be opened — refusing non-admin requests (503)"));
+    }
   }
-  app.use(createKeyAuthMiddleware({ registry: keys.registry, legacySecret: proxySecret }));
+  app.use(createKeyAuthMiddleware({
+    registry: keys.registry,
+    legacySecret: proxySecret,
+    failClosed: keys.degraded && keysStoreExisted,
+  }));
 
   // ─── Health endpoint (cc-router internal, NOT proxied) ────────────────────
   app.get("/cc-router/health", (_req, res) => {
@@ -327,7 +338,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       operational: createOperationalStatus({
         mode,
         target,
-        authRequired: Boolean(proxySecret),
+        authRequired: Boolean(proxySecret) || Boolean(keys.registry?.hasKeys()) || (keys.degraded && keysStoreExisted),
         accounts: accountViews,
         modelRouting,
       }),
