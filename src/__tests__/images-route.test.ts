@@ -14,7 +14,8 @@ describe("images generations route",()=>{
   it("maps an Image API request to a forced Responses image tool and returns b64_json",async()=>{
     const forward=vi.fn(async({body}:any)=>{
       expect(body).toMatchObject({model:"gpt-6.2-sol",input:[{role:"user",content:[{type:"input_text",text:"a blue square"}]}],tool_choice:{type:"image_generation"},stream:true});
-      expect(body.tools[0]).toMatchObject({type:"image_generation",model:"gpt-image-2.5-flare",quality:"low",size:"1024x1024",n:1});
+      expect(body.tools[0]).toMatchObject({type:"image_generation",model:"gpt-image-2.5-flare",quality:"low",size:"1024x1024"});
+      expect(body.tools[0]).not.toHaveProperty("n");
       return new Response([
         'data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"AQID","revised_prompt":"A solid blue square","output_format":"png","size":"1024x1024","quality":"low"}}',
         'data: {"type":"response.completed","response":{"created_at":123,"usage":{"input_tokens":4,"output_tokens":6,"total_tokens":10}}}',

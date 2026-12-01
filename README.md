@@ -386,6 +386,38 @@ for chunk in client.chat.completions.create(
 
 Discover available subscription models with `GET /v1/models`.
 
+Multimodal user messages accept OpenAI `text` and `image_url` content parts.
+Remote `http(s)` images and base64 data URLs (`jpeg`, `png`, `gif`, `webp`)
+are translated for both Claude Messages and OpenAI Responses.
+
+Image output is available through the OpenAI Images-compatible endpoint when
+an OpenAI subscription account is connected:
+
+```python
+image = client.images.generate(
+    model="gpt-image-2.5-flare",
+    prompt="A blue square on a white background",
+    quality="low",
+)
+print(len(image.data[0].b64_json))
+```
+
+`POST /v1/images/generations` supports base64 JSON responses and Image API
+SSE streaming (`stream=true`, `partial_images=0..3`). The subscription backend
+currently supports one image per request (`n=1`). Claude supports image input,
+but does not generate images.
+
+Run real provider smoke tests against a running router:
+
+```bash
+npm run test:live -- --require-all
+npm run test:live -- --require-all --images  # incurs one image generation
+```
+
+The live suite checks text, SSE streaming with usage, and forced function tools
+for both configured providers. It prints only model ids, token counts, event
+counts, and image byte length—never credentials or image data.
+
 ---
 
 ## Modes of operation

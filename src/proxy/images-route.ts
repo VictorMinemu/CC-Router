@@ -67,7 +67,6 @@ function toResponsesRequest(request: ImageGenerationRequest, responseModel: stri
     tools: [{
       type: "image_generation",
       model: request.model ?? "gpt-image-2.5-flare",
-      n: 1,
       quality: request.quality ?? "auto",
       size: request.size ?? "auto",
       background: request.background ?? "auto",
