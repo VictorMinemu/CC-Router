@@ -683,6 +683,12 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     const keyId = req._ccKeyId ?? null;
     // Same billable definition as the proxied path: input + output + cache.
     const u = details.usage;
+    stats.totalRequests++;
+    if (details.statusCode >= 400) stats.totalErrors++;
+    stats.totalInputTokens += u.inputTokens;
+    stats.totalOutputTokens += u.outputTokens;
+    stats.totalCacheReadTokens += u.cacheReadTokens ?? 0;
+    stats.totalCacheCreationTokens += u.cacheCreationTokens ?? 0;
     const tokens = u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheCreationTokens ?? 0);
     if (keyId && keys.registry) keys.registry.recordUsage(keyId, ts, tokens);
     keys.writer?.enqueue({

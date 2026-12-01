@@ -189,9 +189,10 @@ export class ModelCatalog {
     }
 
     const direct = await this.lookup(provider, parsed.upstreamModel, requested);
-    if (direct.ok || requested.includes("/")) return direct;
+    if (requested.includes("/") || (direct.ok && direct.verified)) return direct;
 
-    // A bare id that is not a Claude model may be an OpenAI one (gpt-6.2-sol).
+    // A bare id that is not a known Claude model may be an OpenAI one (gpt-6.2-sol).
+    // This also covers an unverified Claude lookup, e.g. no Claude account at all.
     if (isImageModel(requested)) return this.resolveImage(requested);
     const openai = await this.snapshot("openai_subscription");
     const match = openai.models.get(routing.openAIAliases?.[requested] ?? requested);

@@ -18,6 +18,12 @@ export function parseSseLines(input: string): ParsedSse {
   return { events, remainder };
 }
 
+/**
+ * Anthropic SDKs dispatch on the SSE `event:` field and drop events without
+ * it, so the type is repeated there whenever the payload has one.
+ */
 export function encodeSseEvent(event: unknown): string {
-  return `data: ${JSON.stringify(event)}\n\n`;
+  const type = typeof event === "object" && event !== null ? (event as { type?: unknown }).type : undefined;
+  const name = typeof type === "string" && /^[\w.-]+$/.test(type) ? `event: ${type}\n` : "";
+  return `${name}data: ${JSON.stringify(event)}\n\n`;
 }

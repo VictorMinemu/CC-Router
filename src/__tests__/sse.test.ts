@@ -9,9 +9,10 @@ describe("SSE helpers", () => {
     expect(parsed.remainder).toBe("data: {\"type\"");
   });
 
-  it("encodes JSON events in SSE data format", () => {
-    expect(encodeSseEvent({ type: "response.completed" })).toBe(
-      "data: {\"type\":\"response.completed\"}\n\n",
+  it("names the SSE event after the payload type, as Anthropic SDKs require", () => {
+    expect(encodeSseEvent({ type: "message_start" })).toBe(
+      "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
     );
+    expect(encodeSseEvent({ value: 1 })).toBe("data: {\"value\":1}\n\n");
   });
 });
