@@ -5,14 +5,28 @@ import type { OpenAISubscriptionAccount } from "../providers/openai/token-refres
 import { selectRoute } from "../providers/route-selector.js";
 import {
   anthropicToChat,
+  anthropicUsage,
   chatToAnthropic,
   chatToResponses,
   claudeEmulatedParams,
+  droppedParams,
+  emulatedStopSequences,
+  imageOutput,
+  PROVIDER_NAMES,
   responsesToChat,
+  responsesUsage,
   validateChatCompletionRequest,
 } from "../protocol/chat-completions.js";
-import type { ChatCompletionRequest } from "../protocol/chat-completions-types.js";
+import type { ChatCompletionRequest, ChatUsage } from "../protocol/chat-completions-types.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
+import {
+  ANTHROPIC_REASONING_FORMAT,
+  claudeBudgetFallback,
+  isAdaptiveUnsupported,
+  OPENAI_REASONING_FORMAT,
+  reasoningPlan,
+} from "../protocol/reasoning.js";
+import { StopMatcher, truncateAtStop } from "../protocol/stop-matcher.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import type { Account } from "./types.js";
 import { parseSseJsonEvents } from "./sse-events.js";
@@ -44,6 +58,20 @@ export interface ChatCompletionsOptions {
   onAnthropicStatus?: (account: Account, status: number, details: AnthropicStatusDetails) => void;
 }
 
+/** Everything the response side needs to know about one request. */
+interface Exchange {
+  req: Request;
+  res: Response;
+  request: ChatCompletionRequest;
+  provider: Provider;
+  accountId: string;
+  upstreamModel: string;
+  /** Stop sequences the gateway applies itself. */
+  stops: string[];
+  hideReasoning: boolean;
+  opts: ChatCompletionsOptions;
+}
+
 const defaultAnthropic: Forward = ({ body, headers }) =>
   fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body) });
 const defaultOpenAI: Forward = ({ body, account, stream, headers }) =>
@@ -51,68 +79,88 @@ const defaultOpenAI: Forward = ({ body, account, stream, headers }) =>
 
 export function mountChatCompletionsRoute(app: Express, opts: ChatCompletionsOptions): void {
   app.post("/v1/chat/completions", express.json({ limit: "50mb" }), async (req, res) => {
+    const request = req.body as ChatCompletionRequest;
+    let provider: Provider = "anthropic";
     try {
-      const request = req.body as ChatCompletionRequest;
       const validation = validateChatCompletionRequest(request);
-      if (validation) return openAIError(res, 400, validation, "invalid_request_error", "invalid_request");
+      if (validation) return openAIError(res, 400, validation, "invalid_request_error");
       const route = selectRoute(request.model, opts.modelRouting);
+      provider = route.provider === "anthropic_subscription" ? "anthropic" : "openai";
       const sessionId = sessionIdFor(req._ccKeyId);
+      const hideReasoning = reasoningPlan(request)?.exclude === true;
+      declare(res, "x-cc-router-ignored-params", droppedParams(request, provider));
 
-      if (route.provider === "anthropic_subscription") {
+      if (provider === "anthropic") {
         const account = opts.getAnthropicAccount();
         if (!account) return noAccounts(res, "Anthropic");
         if (opts.prepareAnthropicAccount && !await opts.prepareAnthropicAccount(account)) {
-          return openAIError(res, 401, "Anthropic token refresh failed", "authentication_error", "authentication_error");
+          return openAIError(res, 401, "Anthropic token refresh failed", "authentication_error");
         }
-        const body = chatToAnthropic(request, opts.modelRouting);
+        declare(res, "x-cc-router-emulated-params", claudeEmulatedParams(request));
+        let body = chatToAnthropic(request, opts.modelRouting);
         body.metadata = { user_id: `cc-router-${sessionId}` };
-        const emulated = claudeEmulatedParams(request);
-        if (emulated.length) res.setHeader("x-cc-router-emulated-params", emulated.join(","));
-        const upstream = await (opts.forwardAnthropic ?? defaultAnthropic)({
-          body, headers: claudeHeaders(account.tokens.accessToken, sessionId), account, stream: request.stream === true,
+        const send = async () => {
+          const upstream = await (opts.forwardAnthropic ?? defaultAnthropic)({
+            body, headers: claudeHeaders(account.tokens.accessToken, sessionId), account, stream: request.stream === true,
+          });
+          opts.onAnthropicStatus?.(account, upstream.status, anthropicStatusDetails(upstream));
+          return upstream;
+        };
+        let upstream = await send();
+        if (body.thinking?.["type"] === "adaptive" && upstream.status === 400) {
+          // Older models only take budgeted thinking.
+          const text = await upstream.text();
+          if (isAdaptiveUnsupported(upstream.status, text)) {
+            body = claudeBudgetFallback(body, request.max_completion_tokens ?? request.max_tokens);
+            upstream = await send();
+          } else {
+            upstream = new Response(text, { status: upstream.status, headers: upstream.headers });
+          }
+        }
+        await finish(upstream, {
+          req, res, request, provider, accountId: account.id, upstreamModel: body.model ?? route.upstreamModel,
+          stops: emulatedStopSequences(request, "anthropic"), hideReasoning, opts,
         });
-        opts.onAnthropicStatus?.(account, upstream.status, anthropicStatusDetails(upstream));
-        await finish(upstream, req, res, request, account.id, body.model ?? route.upstreamModel, "anthropic", opts);
       } else {
         const account = opts.getOpenAIAccount();
         if (!account) return noAccounts(res, "OpenAI");
         if (opts.prepareOpenAIAccount && !await opts.prepareOpenAIAccount(account)) {
-          return openAIError(res, 401, "OpenAI token refresh failed", "authentication_error", "authentication_error");
+          return openAIError(res, 401, "OpenAI token refresh failed", "authentication_error");
         }
-        // The Codex backend rejects these with 400 (spike §4): drop and declare.
-        const ignored = ["temperature", "top_p"].filter(p => request[p as "temperature" | "top_p"] !== undefined);
-        if (ignored.length) res.setHeader("x-cc-router-ignored-params", ignored.join(","));
+        const stops = emulatedStopSequences(request, "openai");
+        declare(res, "x-cc-router-emulated-params", stops.length ? ["stop"] : []);
         const body = chatToResponses(request, opts.modelRouting);
         const upstream = await (opts.forwardOpenAI ?? defaultOpenAI)({
           body, headers: codexHeaders(account, sessionId), account, stream: request.stream === true,
         });
-        await finish(upstream, req, res, request, account.id, body.model, "openai", opts);
+        await finish(upstream, { req, res, request, provider, accountId: account.id, upstreamModel: body.model, stops, hideReasoning, opts });
       }
     } catch (error) {
-      if (!res.headersSent) openAIError(res, 502, (error as Error).message, "upstream_error", "upstream_error");
-      else endStreamWithError(res, (error as Error).message);
+      const message = (error as Error).message;
+      if (!res.headersSent) openAIError(res, 502, message, "upstream_error", { provider_name: PROVIDER_NAMES[provider] });
+      else if (!res.writableEnded) endStreamWithError(res, message, request?.model ?? "", provider);
     }
   });
 }
 
-async function finish(
-  upstream: globalThis.Response, req: Request, res: Response, request: ChatCompletionRequest,
-  accountId: string, upstreamModel: string, provider: Provider, opts: ChatCompletionsOptions,
-): Promise<void> {
+function declare(res: Response, header: string, params: string[]): void {
+  if (params.length) res.setHeader(header, params.join(","));
+}
+
+async function finish(upstream: globalThis.Response, ex: Exchange): Promise<void> {
   const report = (statusCode: number, usage: OpenAIUsage) =>
-    opts.onUsage?.(req, { accountId, model: upstreamModel, statusCode, usage });
+    ex.opts.onUsage?.(ex.req, { accountId: ex.accountId, model: ex.upstreamModel, statusCode, usage });
 
   if (!upstream.ok) {
     const type = upstream.status === 429 ? "rate_limit_error" : "upstream_error";
-    openAIError(res, upstream.status, await upstreamMessage(upstream), type, "upstream_error");
+    openAIError(ex.res, upstream.status, await upstreamMessage(upstream), type, { provider_name: PROVIDER_NAMES[ex.provider] });
     report(upstream.status, emptyUsage());
     return;
   }
 
-  if (request.stream) {
+  if (ex.request.stream) {
     try {
-      const usage = await streamAsChat(upstream, res, request.model, provider, request.stream_options?.include_usage === true);
-      report(upstream.status, usage);
+      report(upstream.status, await streamAsChat(upstream, ex));
     } catch (error) {
       report(502, error instanceof ProviderStreamError ? error.usage : emptyUsage());
       throw error;
@@ -120,19 +168,31 @@ async function finish(
     return;
   }
 
-  const body = provider === "anthropic" ? await upstream.json() : await collectCodex(upstream);
-  const result = provider === "anthropic" ? anthropicToChat(body) : responsesToChat(body);
-  result.model = request.model;
-  res.json(result);
-  const usage: OpenAIUsage = { inputTokens: result.usage.prompt_tokens, outputTokens: result.usage.completion_tokens };
-  if (provider === "anthropic") Object.assign(usage, anthropicCacheUsage((body as any).usage));
-  report(upstream.status, usage);
+  const options = { hideReasoning: ex.hideReasoning };
+  const body = ex.provider === "anthropic" ? await upstream.json() : await collectCodex(upstream);
+  const result = ex.provider === "anthropic" ? anthropicToChat(body, options) : responsesToChat(body, options);
+  result.model = ex.request.model;
+  const choice = result.choices[0];
+  if (ex.stops.length && typeof choice.message.content === "string") {
+    const cut = truncateAtStop(choice.message.content, ex.stops);
+    if (cut.stopped) {
+      // Generation ends at the stop sequence: nothing after it is returned.
+      choice.message = { role: "assistant", content: cut.text || null };
+      choice.finish_reason = "stop";
+    }
+  }
+  ex.res.json(result);
+  report(upstream.status, internalUsage(ex.provider, (body as any).usage));
 }
 
-function anthropicCacheUsage(usage: Record<string, number> | undefined): Pick<OpenAIUsage, "cacheReadTokens" | "cacheCreationTokens"> {
+/** Usage for quotas: Claude cache tokens are counted separately from input. */
+function internalUsage(provider: Provider, usage: any): OpenAIUsage {
+  if (provider === "openai") return { inputTokens: usage?.input_tokens ?? 0, outputTokens: usage?.output_tokens ?? 0 };
   return {
-    cacheReadTokens: usage?.["cache_read_input_tokens"] ?? 0,
-    cacheCreationTokens: usage?.["cache_creation_input_tokens"] ?? 0,
+    inputTokens: usage?.input_tokens ?? 0,
+    outputTokens: usage?.output_tokens ?? 0,
+    cacheReadTokens: usage?.cache_read_input_tokens ?? 0,
+    cacheCreationTokens: usage?.cache_creation_input_tokens ?? 0,
   };
 }
 
@@ -141,16 +201,20 @@ function anthropicCacheUsage(usage: Record<string, number> | undefined): Pick<Op
  * indexes, which must start at 0 and count only tool calls.
  */
 class ToolCallIndexer {
-  private readonly byUpstream = new Map<number, number>();
+  private readonly byUpstream = new Map<number | string, number>();
 
-  start(upstreamIndex: number): number {
+  start(upstreamIndex: number | string): number {
     const index = this.byUpstream.size;
     this.byUpstream.set(upstreamIndex, index);
     return index;
   }
 
-  lookup(upstreamIndex: number): number | undefined {
+  lookup(upstreamIndex: number | string): number | undefined {
     return this.byUpstream.get(upstreamIndex);
+  }
+
+  index(upstreamIndex: number | string): number {
+    return this.lookup(upstreamIndex) ?? this.start(upstreamIndex);
   }
 
   get seen(): boolean {
@@ -158,10 +222,9 @@ class ToolCallIndexer {
   }
 }
 
-async function streamAsChat(
-  upstream: globalThis.Response, res: Response, model: string, provider: Provider, includeUsage: boolean,
-): Promise<OpenAIUsage> {
+async function streamAsChat(upstream: globalThis.Response, ex: Exchange): Promise<OpenAIUsage> {
   if (!upstream.body) throw new Error("Upstream response has no body");
+  const { res, request, provider } = ex;
   res.status(upstream.status);
   res.setHeader("content-type", "text/event-stream; charset=utf-8");
   res.setHeader("cache-control", "no-cache");
@@ -170,84 +233,142 @@ async function streamAsChat(
 
   const id = `chatcmpl-${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
-  const usage: OpenAIUsage = provider === "anthropic"
-    ? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 }
-    : emptyUsage();
+  const providerName = PROVIDER_NAMES[provider];
+  const includeUsage = request.stream_options?.include_usage === true || request.usage?.include === true;
   const tools = new ToolCallIndexer();
+  const reasoningIndexes = new ToolCallIndexer();
+  const stopMatcher = ex.stops.length ? new StopMatcher(ex.stops) : null;
+  let rawUsage: any = {};
   let finishReason: FinishReason = "stop";
+  let nativeFinish: string | null = null;
   let completed = false;
+  let clientDone = false;
 
-  const emit = (delta: Record<string, unknown>, finishValue: string | null = null, finalUsage?: OpenAIUsage) => {
-    const chunk: Record<string, unknown> = { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishValue }] };
-    if (finalUsage) {
-      chunk.usage = { prompt_tokens: finalUsage.inputTokens, completion_tokens: finalUsage.outputTokens, total_tokens: finalUsage.inputTokens + finalUsage.outputTokens };
-    }
-    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  const write = (chunk: Record<string, unknown>) => {
+    if (!clientDone) res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: request.model, provider: providerName, ...chunk })}\n\n`);
   };
-  const emitToolStart = (index: number, callId: string, name: string, args: string) =>
+  const emit = (delta: Record<string, unknown>) => {
+    if (!stopMatcher?.stopped) write({ choices: [{ index: 0, delta, finish_reason: null, native_finish_reason: null }] });
+  };
+  const usageSoFar = (): OpenAIUsage => internalUsage(provider, rawUsage);
+  const publicUsage = (): ChatUsage => provider === "anthropic" ? anthropicUsage(rawUsage) : responsesUsage(rawUsage);
+  const end = (reason: FinishReason) => {
+    write({ choices: [{ index: 0, delta: {}, finish_reason: reason, native_finish_reason: nativeFinish }] });
+    if (includeUsage) write({ choices: [], usage: publicUsage() });
+    if (!clientDone) {
+      res.write("data: [DONE]\n\n");
+      res.end();
+      clientDone = true;
+    }
+  };
+
+  const emitText = (text: string) => {
+    if (!stopMatcher) return emit({ content: text });
+    if (stopMatcher.stopped) return;
+    const ready = stopMatcher.push(text);
+    if (ready) write({ choices: [{ index: 0, delta: { content: ready }, finish_reason: null, native_finish_reason: null }] });
+    // The rest of the generation is still read for usage, but the client is
+    // done unless it asked for the usage chunk.
+    if (stopMatcher.stopped && !includeUsage) end("stop");
+  };
+  const flushText = () => {
+    const rest = stopMatcher?.flush();
+    if (rest) emit({ content: rest });
+  };
+  const emitToolStart = (index: number, callId: string, name: string, args: string) => {
+    flushText();
     emit({ tool_calls: [{ index, id: callId, type: "function", function: { name, arguments: args } }] });
+  };
   const emitToolArgs = (upstreamIndex: number, args: string) => {
     const index = tools.lookup(upstreamIndex);
     if (index !== undefined) emit({ tool_calls: [{ index, function: { arguments: args } }] });
   };
+  const emitReasoning = (text: string | null, detail: Record<string, unknown>) => {
+    if (ex.hideReasoning) return;
+    emit({ ...(text ? { reasoning: text } : {}), reasoning_details: [detail] });
+  };
 
   const handleAnthropic = (event: any) => {
     switch (event.type) {
-      case "message_start": {
-        const u = event.message?.usage ?? {};
-        usage.inputTokens = u.input_tokens ?? usage.inputTokens;
-        usage.outputTokens = u.output_tokens ?? usage.outputTokens;
-        usage.cacheReadTokens = u.cache_read_input_tokens ?? usage.cacheReadTokens;
-        usage.cacheCreationTokens = u.cache_creation_input_tokens ?? usage.cacheCreationTokens;
+      case "message_start":
+        rawUsage = { ...rawUsage, ...event.message?.usage };
         break;
-      }
       case "message_delta":
-        usage.outputTokens = event.usage?.output_tokens ?? usage.outputTokens;
+        rawUsage = { ...rawUsage, ...event.usage };
+        if (event.delta?.stop_reason) nativeFinish = event.delta.stop_reason;
         if (event.delta?.stop_reason === "max_tokens") finishReason = "length";
         else if (event.delta?.stop_reason === "refusal") finishReason = "content_filter";
         break;
-      case "content_block_start":
-        if (event.content_block?.type === "tool_use") {
-          emitToolStart(tools.start(event.index ?? 0), event.content_block.id, event.content_block.name, "");
+      case "content_block_start": {
+        const block = event.content_block;
+        if (block?.type === "tool_use") emitToolStart(tools.start(event.index ?? 0), block.id, block.name, "");
+        else if (block?.type === "redacted_thinking") {
+          emitReasoning(null, { type: "reasoning.encrypted", data: block.data, format: ANTHROPIC_REASONING_FORMAT, index: reasoningIndexes.index(event.index ?? 0) });
         }
         break;
-      case "content_block_delta":
-        if (event.delta?.type === "text_delta") emit({ content: event.delta.text });
-        else if (event.delta?.type === "input_json_delta") emitToolArgs(event.index ?? 0, event.delta.partial_json ?? "");
+      }
+      case "content_block_delta": {
+        const delta = event.delta;
+        const at = event.index ?? 0;
+        if (delta?.type === "text_delta") emitText(delta.text);
+        else if (delta?.type === "input_json_delta") emitToolArgs(at, delta.partial_json ?? "");
+        else if (delta?.type === "thinking_delta") {
+          emitReasoning(delta.thinking, { type: "reasoning.text", text: delta.thinking, format: ANTHROPIC_REASONING_FORMAT, index: reasoningIndexes.index(at) });
+        } else if (delta?.type === "signature_delta") {
+          emitReasoning(null, { type: "reasoning.text", text: "", signature: delta.signature, format: ANTHROPIC_REASONING_FORMAT, index: reasoningIndexes.index(at) });
+        }
         break;
+      }
       case "message_stop":
         completed = true;
         break;
       case "error":
-        throw new ProviderStreamError(event.error?.message ?? "Anthropic stream failed", usage);
+        throw new ProviderStreamError(event.error?.message ?? "Anthropic stream failed", usageSoFar());
     }
   };
 
   const handleOpenAI = (event: any) => {
     switch (event.type) {
       case "response.output_text.delta":
-        emit({ content: event.delta });
+        emitText(event.delta ?? "");
         break;
+      case "response.reasoning_summary_text.delta": {
+        const key = `${event.item_id ?? event.output_index}:${event.summary_index ?? 0}`;
+        emitReasoning(event.delta, { type: "reasoning.summary", summary: event.delta, format: OPENAI_REASONING_FORMAT, index: reasoningIndexes.index(key), id: event.item_id ?? null });
+        break;
+      }
       case "response.output_item.added":
         if (event.item?.type === "function_call") {
           emitToolStart(tools.start(event.output_index ?? 0), event.item.call_id, event.item.name, event.item.arguments ?? "");
         }
         break;
+      case "response.output_item.done": {
+        const item = event.item;
+        if (item?.type === "image_generation_call" && item.result) {
+          flushText();
+          emit({ images: [imageOutput(item)] });
+        } else if (item?.type === "reasoning" && item.encrypted_content) {
+          emitReasoning(null, { type: "reasoning.encrypted", data: item.encrypted_content, format: OPENAI_REASONING_FORMAT, index: reasoningIndexes.index(`enc:${item.id ?? event.output_index}`), id: item.id ?? null });
+        }
+        break;
+      }
       case "response.function_call_arguments.delta":
         emitToolArgs(event.output_index ?? 0, event.delta ?? "");
         break;
       case "response.completed":
       case "response.incomplete":
         completed = true;
-        usage.inputTokens = event.response?.usage?.input_tokens ?? usage.inputTokens;
-        usage.outputTokens = event.response?.usage?.output_tokens ?? usage.outputTokens;
+        rawUsage = event.response?.usage ?? rawUsage;
+        nativeFinish = event.response?.status === "incomplete"
+          ? event.response?.incomplete_details?.reason ?? "incomplete"
+          : event.response?.status ?? "completed";
         if (event.type === "response.incomplete" || event.response?.status === "incomplete") {
           finishReason = event.response?.incomplete_details?.reason === "content_filter" ? "content_filter" : "length";
         }
         break;
       case "error":
       case "response.failed":
-        throw new ProviderStreamError(event.error?.message ?? event.response?.error?.message ?? "OpenAI stream failed", usage);
+        throw new ProviderStreamError(event.error?.message ?? event.response?.error?.message ?? "OpenAI stream failed", usageSoFar());
     }
   };
 
@@ -258,22 +379,35 @@ async function streamAsChat(
       else handleOpenAI(event);
     }
   } catch (error) {
-    throw error instanceof ProviderStreamError ? error : new ProviderStreamError((error as Error).message, usage);
+    throw error instanceof ProviderStreamError ? error : new ProviderStreamError((error as Error).message, usageSoFar());
   }
-  if (!completed) throw new ProviderStreamError(`${provider} stream ended before completion`, usage);
-  if (tools.seen && finishReason === "stop") finishReason = "tool_calls";
+  if (!completed) throw new ProviderStreamError(`${provider} stream ended before completion`, usageSoFar());
 
-  emit({}, finishReason);
-  if (includeUsage) emit({}, null, usage);
-  res.write("data: [DONE]\n\n");
-  res.end();
-  return usage;
+  if (stopMatcher?.stopped) finishReason = "stop";
+  else {
+    flushText();
+    if (tools.seen && finishReason === "stop") finishReason = "tool_calls";
+  }
+  end(finishReason);
+  return usageSoFar();
 }
 
+/**
+ * The Codex backend's terminal event sometimes carries an empty `output`; the
+ * items then only arrive as output_item.done events, so they are kept here.
+ */
 async function collectCodex(response: globalThis.Response): Promise<any> {
   if (!response.body) throw new Error("Codex response has no body");
+  const items: Array<{ at: number; item: unknown }> = [];
   for await (const event of parseSseJsonEvents(response.body)) {
-    if (event.type === "response.completed" || event.type === "response.incomplete") return event.response;
+    if (event.type === "response.output_item.done" && event.item) items.push({ at: event.output_index ?? items.length, item: event.item });
+    if (event.type === "response.completed" || event.type === "response.incomplete") {
+      const result = event.response ?? {};
+      if (!result.output?.length && items.length) {
+        result.output = items.sort((a, b) => a.at - b.at).map(entry => entry.item);
+      }
+      return result;
+    }
     if (event.type === "response.failed" || event.type === "error") {
       throw new Error(event.error?.message ?? event.response?.error?.message ?? "Codex request failed");
     }
@@ -329,12 +463,13 @@ function chatGptAccountId(token: string): string | undefined {
   }
 }
 
-function openAIError(res: Response, status: number, message: string, type: string, code: string): void {
-  res.status(status).json({ error: { message, type, param: null, code } });
+/** OpenRouter error shape: numeric `code` equal to the HTTP status. */
+function openAIError(res: Response, status: number, message: string, type: string, metadata?: Record<string, unknown>): void {
+  res.status(status).json({ error: { message, type, param: null, code: status, ...(metadata ? { metadata } : {}) } });
 }
 
 function noAccounts(res: Response, provider: string): void {
-  openAIError(res, 503, `No ${provider} subscription accounts configured`, "service_unavailable", "no_accounts");
+  openAIError(res, 503, `No ${provider} subscription accounts configured`, "service_unavailable");
 }
 
 async function upstreamMessage(response: globalThis.Response): Promise<string> {
@@ -351,8 +486,15 @@ function emptyUsage(): OpenAIUsage {
   return { inputTokens: 0, outputTokens: 0 };
 }
 
-function endStreamWithError(res: Response, message: string): void {
-  res.write(`data: ${JSON.stringify({ error: { message, type: "upstream_error", param: null, code: "upstream_error" } })}\n\n`);
+/** OpenRouter mid-stream error: an error chunk with finish_reason "error". */
+function endStreamWithError(res: Response, message: string, model: string, provider: Provider): void {
+  const chunk = {
+    id: `chatcmpl-${randomUUID()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model,
+    provider: PROVIDER_NAMES[provider],
+    error: { code: 502, message, type: "upstream_error" },
+    choices: [{ index: 0, delta: { content: "" }, finish_reason: "error", native_finish_reason: null }],
+  };
+  res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   res.write("data: [DONE]\n\n");
   res.end();
 }

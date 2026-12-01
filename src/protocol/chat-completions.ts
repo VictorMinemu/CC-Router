@@ -2,7 +2,27 @@ import { isIP } from "net";
 import { parseModelRef, type ModelRoutingConfig } from "./model-ref.js";
 import type { AnthropicMessagesRequest } from "./anthropic-types.js";
 import type { OpenAIResponseCompleted, OpenAIResponsesRequest } from "./openai-responses-types.js";
-import type { ChatCompletion, ChatCompletionRequest, ChatContentPart, ChatMessage } from "./chat-completions-types.js";
+import type {
+  ChatCompletion,
+  ChatCompletionRequest,
+  ChatContentPart,
+  ChatFilePart,
+  ChatImageOutput,
+  ChatMessage,
+  ChatUsage,
+} from "./chat-completions-types.js";
+import { DEFAULT_IMAGE_DRIVER_MODEL, DEFAULT_IMAGE_MODEL, isImageModel } from "./image-defaults.js";
+import {
+  claudeReasoningDetails,
+  claudeThinking,
+  claudeThinkingBlocks,
+  codexReasoning,
+  codexReasoningDetails,
+  codexReasoningItems,
+  reasoningPlan,
+  validateReasoning,
+} from "./reasoning.js";
+import { stopSequences } from "./stop-matcher.js";
 
 /**
  * Mandatory first system block for Claude subscription (OAuth) requests.
@@ -11,20 +31,26 @@ import type { ChatCompletion, ChatCompletionRequest, ChatContentPart, ChatMessag
  */
 export const CLAUDE_SUBSCRIPTION_SYSTEM = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
+export const PROVIDER_NAMES = { anthropic: "Anthropic", openai: "OpenAI" } as const;
+
 const DATA_IMAGE = /^data:(image\/(?:jpeg|png|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+const DATA_FILE = /^data:([\w.+-]+\/[\w.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/;
 const ROLES = new Set(["system", "developer", "user", "assistant", "tool"]);
 const TOOL_CHOICE_MODES = new Set(["none", "auto", "required"]);
+const MODALITIES = new Set(["text", "image"]);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_STOP_SEQUENCES = 16;
 
 type NamedToolChoice = { type: "function"; function: { name: string } };
 
 // ─── Validation ──────────────────────────────────────────────────────────────
 
-function validBase64(value: string): boolean {
+function validBase64(value: string, maxBytes: number): boolean {
   if (value.length % 4 !== 0) return false;
   try {
     const bytes = Buffer.from(value, "base64");
-    return bytes.length <= MAX_IMAGE_BYTES && bytes.toString("base64") === value;
+    return bytes.length <= maxBytes && bytes.toString("base64") === value;
   } catch {
     return false;
   }
@@ -61,10 +87,11 @@ function privateIPv6(host: string): boolean {
 }
 
 /**
- * Defence in depth for image URLs (the provider, not CC-Router, fetches them).
- * IP rules apply only to IP literals, so hostnames such as fda.gov pass.
+ * Defence in depth for image and file URLs (the provider, not CC-Router,
+ * fetches them). IP rules apply only to IP literals, so hostnames such as
+ * fda.gov pass.
  */
-function safePublicImageUrl(value: string): boolean {
+function safePublicUrl(value: string): boolean {
   let url: URL;
   try {
     url = new URL(value);
@@ -105,37 +132,73 @@ function validateTools(req: ChatCompletionRequest): string | null {
   return null;
 }
 
+function validateFilePart(part: ChatFilePart): string | null {
+  const file = part.file;
+  if (!file || typeof file !== "object") return "File content parts require a file object";
+  if (file.file_id !== undefined) return "file_id is not supported; send file_data as a base64 data URL or a public URL";
+  if (typeof file.file_data !== "string" || !file.file_data) return "File content parts require file_data";
+  if (!file.file_data.startsWith("data:")) {
+    return safePublicUrl(file.file_data) ? null : "File URL must be a safe public http(s) URL";
+  }
+  const match = DATA_FILE.exec(file.file_data);
+  if (!match || !validBase64(match[2], MAX_FILE_BYTES)) return "File data URL must be base64 and at most 32 MB";
+  if (match[1] !== "application/pdf" && !match[1].startsWith("text/")) return "Files must be PDF (application/pdf) or plain text (text/*)";
+  return null;
+}
+
+function validateContentPart(part: ChatContentPart, role: ChatMessage["role"]): string | null {
+  if (!part || typeof part !== "object" || !("type" in part)) return "Each content part must be an object with a type";
+  const type = (part as { type: unknown }).type;
+  if (type === "text") return typeof (part as { text?: unknown }).text === "string" ? null : "Text content parts require a string text field";
+  if (role !== "user") return "Image, file and other media content parts are only supported in user messages";
+  if (type === "input_audio") return "Audio input is not supported: neither Claude nor ChatGPT subscriptions accept audio";
+  if (type === "video_url" || type === "input_video") return "Video input is not supported by Claude or ChatGPT subscriptions";
+  if (type === "file") return validateFilePart(part as ChatFilePart);
+  if (type !== "image_url" || typeof (part as { image_url?: { url?: unknown } }).image_url?.url !== "string") {
+    return "Each content part must be text, image_url, or file";
+  }
+  const url = (part as { image_url: { url: string } }).image_url.url;
+  if (url.startsWith("data:")) {
+    const match = DATA_IMAGE.exec(url);
+    if (!match || !validBase64(match[2], MAX_IMAGE_BYTES)) return "Image data URL must contain a supported media type and valid base64 data";
+  } else if (!safePublicUrl(url)) {
+    return "Image URL must use safe public http; accepted schemes are http, https, or base64 data URL";
+  }
+  return null;
+}
+
 function validateMessage(message: ChatMessage): string | null {
   if (!message || typeof message !== "object") return "Each message must be an object";
   if (!ROLES.has(message.role)) return "Each message role must be system, developer, user, assistant, or tool";
   if (message.content !== null && typeof message.content !== "string" && !Array.isArray(message.content)) {
     return "Message content must be a string, array, or null";
   }
-  if (Array.isArray(message.content) && (message.role === "system" || message.role === "developer" || message.role === "tool")) {
-    return `${message.role} message content must be a string or null`;
-  }
   if (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.some(call =>
     !call || call.type !== "function" || typeof call.id !== "string"
     || typeof call.function?.name !== "string" || typeof call.function?.arguments !== "string"))) {
     return "tool_calls must contain valid function calls";
   }
+  if (message.reasoning_details !== undefined && !Array.isArray(message.reasoning_details)) return "reasoning_details must be an array";
   if (!Array.isArray(message.content)) return null;
-
   for (const part of message.content) {
-    if (!part || typeof part !== "object" || !("type" in part)) return "Each content part must be a text or image_url object";
-    if (part.type === "text") {
-      if (typeof part.text !== "string") return "Text content parts require a string text field";
-      continue;
-    }
-    if (part.type !== "image_url" || typeof part.image_url?.url !== "string") return "Each content part must be text or image_url";
-    if (message.role !== "user") return "Image content parts are only supported in user messages";
-    const url = part.image_url.url;
-    if (url.startsWith("data:")) {
-      const match = DATA_IMAGE.exec(url);
-      if (!match || !validBase64(match[2])) return "Image data URL must contain a supported media type and valid base64 data";
-    } else if (!safePublicImageUrl(url)) {
-      return "Image URL must use safe public http; accepted schemes are http, https, or base64 data URL";
-    }
+    const error = validateContentPart(part, message.role);
+    if (error) return error;
+  }
+  return null;
+}
+
+function validateStop(stop: unknown): string | null {
+  if (stop === undefined || stop === null || typeof stop === "string") return null;
+  if (!Array.isArray(stop) || stop.some(s => typeof s !== "string")) return "stop must be a string or an array of strings";
+  return stop.length > MAX_STOP_SEQUENCES ? `stop accepts at most ${MAX_STOP_SEQUENCES} sequences` : null;
+}
+
+function validateModalities(req: ChatCompletionRequest): string | null {
+  const modalities = req.modalities as unknown;
+  if (modalities === undefined || modalities === null) return null;
+  if (!Array.isArray(modalities) || modalities.some(m => !MODALITIES.has(m))) return "modalities must be an array of \"text\" and \"image\"";
+  if (wantsImageOutput(req) && parseModelRef(req.model).provider !== "openai_subscription") {
+    return "Image output (modalities: [\"image\"]) is only available on openai/* models";
   }
   return null;
 }
@@ -144,11 +207,11 @@ export function validateChatCompletionRequest(req: ChatCompletionRequest): strin
   if (!req || typeof req.model !== "string" || !Array.isArray(req.messages)) return "model and messages are required";
   if (req.messages.length === 0) return "messages must contain at least one message";
   if (req.n !== undefined && req.n !== 1) return "Only n=1 is supported";
-  const toolsError = validateTools(req);
-  if (toolsError) return toolsError;
+  const error = validateTools(req) ?? validateStop(req.stop) ?? validateReasoning(req) ?? validateModalities(req);
+  if (error) return error;
   for (const message of req.messages) {
-    const error = validateMessage(message);
-    if (error) return error;
+    const messageError = validateMessage(message);
+    if (messageError) return messageError;
   }
   return null;
 }
@@ -177,16 +240,61 @@ function parseArgs(value: string): unknown {
   }
 }
 
+export function wantsImageOutput(req: ChatCompletionRequest): boolean {
+  return Array.isArray(req.modalities) && req.modalities.includes("image");
+}
+
+function requestedMaxTokens(req: ChatCompletionRequest): number | undefined {
+  return req.max_completion_tokens ?? req.max_tokens;
+}
+
+/**
+ * Stop sequences each provider cannot apply itself, so the gateway applies
+ * them to the generated text. Claude rejects whitespace-only sequences; Codex
+ * has no stop parameter at all.
+ */
+export function emulatedStopSequences(req: ChatCompletionRequest, provider: "anthropic" | "openai"): string[] {
+  const stops = stopSequences(req.stop);
+  return provider === "openai" ? stops : stops.filter(s => !s.trim());
+}
+
+/** Request parameters the provider receives in another form or not at all. */
+export function droppedParams(req: ChatCompletionRequest, provider: "anthropic" | "openai"): string[] {
+  const sampling = ["temperature", "top_p"].filter(p => req[p as "temperature" | "top_p"] !== undefined);
+  if (provider === "openai") return sampling; // The Codex backend rejects them (spike §4).
+  const plan = reasoningPlan(req);
+  return plan?.enabled ? sampling : []; // Claude requires the defaults while thinking.
+}
+
 // ─── Chat Completions → Anthropic Messages ───────────────────────────────────
+
+function anthropicFile(file: ChatFilePart["file"]): any {
+  const title = file.filename ? { title: file.filename } : {};
+  const match = DATA_FILE.exec(file.file_data!);
+  if (!match) return { type: "document", source: { type: "url", url: file.file_data }, ...title };
+  if (match[1] === "application/pdf") {
+    return { type: "document", source: { type: "base64", media_type: "application/pdf", data: match[2] }, ...title };
+  }
+  const text = Buffer.from(match[2], "base64").toString("utf8");
+  return { type: "document", source: { type: "text", media_type: "text/plain", data: text }, ...title };
+}
 
 function anthropicContent(parts: ChatContentPart[]): any[] {
   return parts.map(part => {
-    if (part.type === "text") return { type: "text", text: part.text };
+    if (part.type === "text") return { type: "text", text: part.text, ...(part.cache_control ? { cache_control: part.cache_control } : {}) };
+    if (part.type === "file") return anthropicFile(part.file);
     const match = DATA_IMAGE.exec(part.image_url.url);
     return match
       ? { type: "image", source: { type: "base64", media_type: match[1], data: match[2] } }
       : { type: "image", source: { type: "url", url: part.image_url.url } };
   });
+}
+
+function anthropicSystemBlocks(message: ChatMessage): Array<{ type: "text"; text: string; cache_control?: any }> {
+  if (!Array.isArray(message.content)) return [{ type: "text", text: message.content ?? "" }];
+  return message.content
+    .filter(part => part.type === "text")
+    .map(part => ({ type: "text" as const, text: part.text, ...(part.cache_control ? { cache_control: part.cache_control } : {}) }));
 }
 
 /**
@@ -223,6 +331,7 @@ export function claudeEmulatedParams(req: ChatCompletionRequest): string[] {
   const params: string[] = [];
   if (claudeToolChoiceInstruction(req)) params.push("tool_choice");
   if (claudeResponseFormatInstruction(req)) params.push("response_format");
+  if (emulatedStopSequences(req, "anthropic").length) params.push("stop");
   return params;
 }
 
@@ -232,46 +341,61 @@ function anthropicToolChoice(req: ChatCompletionRequest): AnthropicMessagesReque
 }
 
 export function chatToAnthropic(req: ChatCompletionRequest, routing: ModelRoutingConfig = {}): AnthropicMessagesRequest {
-  const clientSystem = req.messages
-    .filter(m => isInstructionRole(m.role))
-    .map(m => ({ type: "text" as const, text: textContent(m.content) }));
+  // Anthropic rejects empty text blocks.
+  const clientSystem = req.messages.filter(m => isInstructionRole(m.role)).flatMap(anthropicSystemBlocks).filter(block => block.text);
   const emulation = claudeEmulationInstructions(req).map(text => ({ type: "text" as const, text }));
+  const plan = reasoningPlan(req);
+  const thinking = plan ? claudeThinking(plan, requestedMaxTokens(req)) : null;
 
   const messages = req.messages.filter(m => !isInstructionRole(m.role)).map(m => {
     if (m.role === "tool") {
       return { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: m.tool_call_id ?? "", content: textContent(m.content) }] };
     }
-    const blocks: any[] = Array.isArray(m.content) ? anthropicContent(m.content) : m.content ? [{ type: "text", text: m.content }] : [];
+    const blocks: any[] = m.role === "assistant" && thinking ? claudeThinkingBlocks(m.reasoning_details) : [];
+    if (Array.isArray(m.content)) blocks.push(...anthropicContent(m.content));
+    else if (m.content) blocks.push({ type: "text", text: m.content });
     for (const call of m.tool_calls ?? []) {
       blocks.push({ type: "tool_use", id: call.id, name: call.function.name, input: parseArgs(call.function.arguments) });
     }
-    const content = blocks.length === 1 && blocks[0].type === "text" ? blocks[0].text : blocks;
-    return { role: m.role === "assistant" ? "assistant" as const : "user" as const, content };
+    const plainText = blocks.length === 1 && blocks[0].type === "text" && !blocks[0].cache_control;
+    return { role: m.role === "assistant" ? "assistant" as const : "user" as const, content: plainText ? blocks[0].text : blocks };
   });
 
+  const nativeStops = stopSequences(req.stop).filter(s => s.trim());
   return {
     model: parseModelRef(req.model, routing).upstreamModel,
     system: [{ type: "text", text: CLAUDE_SUBSCRIPTION_SYSTEM }, ...clientSystem, ...emulation],
     messages,
     tools: req.tools?.map(t => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters ?? { type: "object" } })),
-    max_tokens: req.max_completion_tokens ?? req.max_tokens ?? 4096,
+    max_tokens: thinking?.max_tokens ?? requestedMaxTokens(req) ?? 4096,
     stream: req.stream,
-    temperature: req.temperature,
-    top_p: req.top_p,
+    ...(thinking ? {} : { temperature: req.temperature, top_p: req.top_p }),
+    ...(thinking ? { thinking: thinking.thinking } : {}),
+    ...(thinking?.output_config ? { output_config: thinking.output_config } : {}),
+    ...(nativeStops.length ? { stop_sequences: nativeStops } : {}),
     ...(req.tools?.length ? { tool_choice: anthropicToolChoice(req) } : {}),
   };
 }
 
 // ─── Chat Completions → OpenAI Responses (Codex) ─────────────────────────────
 
+function responsesFile(file: ChatFilePart["file"]): any {
+  const data = file.file_data!;
+  if (!data.startsWith("data:")) return { type: "input_file", file_url: data };
+  const isPdf = DATA_FILE.exec(data)?.[1] === "application/pdf";
+  return { type: "input_file", filename: file.filename ?? (isPdf ? "document.pdf" : "document.txt"), file_data: data };
+}
+
 function responsesContent(message: ChatMessage): any[] {
   const textType = message.role === "assistant" ? "output_text" : "input_text";
   if (typeof message.content === "string" || message.content === null) {
     return [{ type: textType, text: message.content ?? "" }];
   }
-  return message.content.map(part => part.type === "text"
-    ? { type: textType, text: part.text }
-    : { type: "input_image", image_url: part.image_url.url, ...(part.image_url.detail ? { detail: part.image_url.detail } : {}) });
+  return message.content.map(part => {
+    if (part.type === "text") return { type: textType, text: part.text };
+    if (part.type === "file") return responsesFile(part.file);
+    return { type: "input_image", image_url: part.image_url.url, ...(part.image_url.detail ? { detail: part.image_url.detail } : {}) };
+  });
 }
 
 function responsesFormat(req: ChatCompletionRequest): NonNullable<OpenAIResponsesRequest["text"]>["format"] | undefined {
@@ -295,34 +419,54 @@ export function chatToResponses(req: ChatCompletionRequest, routing: ModelRoutin
       input.push({ type: "function_call_output", call_id: m.tool_call_id ?? "", output: textContent(m.content) });
       continue;
     }
+    if (m.role === "assistant") input.push(...codexReasoningItems(m.reasoning_details));
     input.push({ role: m.role, content: responsesContent(m) });
     for (const call of m.tool_calls ?? []) {
       input.push({ type: "function_call", call_id: call.id, name: call.function.name, arguments: call.function.arguments });
     }
   }
 
+  let model = parseModelRef(req.model, routing).upstreamModel;
+  const tools: any[] = req.tools?.map(t => ({ type: "function", name: t.function.name, description: t.function.description, parameters: t.function.parameters ?? { type: "object" } })) ?? [];
   const named = namedToolChoice(req);
-  const toolChoice = named
+  let toolChoice = named
     ? { type: "function" as const, name: named.function.name }
     : (req.tool_choice ?? undefined) as OpenAIResponsesRequest["tool_choice"];
-  const format = responsesFormat(req);
 
+  if (wantsImageOutput(req)) {
+    // An image model id (openai/gpt-image-*) picks the image tool's model; a
+    // chat model then drives it.
+    const imageModel = isImageModel(model) ? model : DEFAULT_IMAGE_MODEL;
+    if (isImageModel(model)) model = routing.openAIDefaultModel ?? DEFAULT_IMAGE_DRIVER_MODEL;
+    tools.push({ type: "image_generation", model: imageModel, output_format: "png" });
+    toolChoice ??= { type: "image_generation" };
+  }
+
+  const format = responsesFormat(req);
+  const plan = reasoningPlan(req);
   return {
-    model: parseModelRef(req.model, routing).upstreamModel,
+    model,
     instructions,
     input,
-    tools: req.tools?.map(t => ({ type: "function", name: t.function.name, description: t.function.description, parameters: t.function.parameters ?? { type: "object" } })),
-    max_output_tokens: req.max_completion_tokens ?? req.max_tokens,
+    // The image tool is only ever added by the gateway, so the shared type stays function-only.
+    tools: tools.length ? tools as OpenAIResponsesRequest["tools"] : undefined,
+    max_output_tokens: requestedMaxTokens(req),
     stream: req.stream,
     tool_choice: toolChoice,
     parallel_tool_calls: req.parallel_tool_calls,
     ...(format ? { text: { format } } : {}),
+    ...(plan ? codexReasoning(plan) : {}),
   };
 }
 
 // ─── Provider responses → Chat Completions ───────────────────────────────────
 
-function anthropicFinishReason(stopReason: string | undefined, hasCalls: boolean): string {
+export interface ChatOutputOptions {
+  /** reasoning.exclude: the model reasons but its reasoning is not returned. */
+  hideReasoning?: boolean;
+}
+
+export function anthropicFinishReason(stopReason: string | undefined, hasCalls: boolean): string {
   if (stopReason === "max_tokens") return "length";
   if (stopReason === "refusal") return "content_filter";
   if (hasCalls || stopReason === "tool_use") return "tool_calls";
@@ -336,21 +480,61 @@ function responsesFinishReason(body: OpenAIResponseCompleted, hasCalls: boolean)
   return hasCalls ? "tool_calls" : "stop";
 }
 
-export function anthropicToChat(body: any): ChatCompletion {
+function responsesNativeFinishReason(body: OpenAIResponseCompleted): string {
+  return body.status === "incomplete" ? body.incomplete_details?.reason ?? "incomplete" : body.status ?? "completed";
+}
+
+/** OpenAI semantics: prompt_tokens includes cached tokens. */
+export function anthropicUsage(usage: any): ChatUsage {
+  const cacheRead = usage?.cache_read_input_tokens ?? 0;
+  const cacheWrite = usage?.cache_creation_input_tokens ?? 0;
+  const prompt = (usage?.input_tokens ?? 0) + cacheRead + cacheWrite;
+  const completion = usage?.output_tokens ?? 0;
+  return chatUsage(prompt, completion, cacheRead, cacheWrite, usage?.output_tokens_details?.thinking_tokens ?? 0);
+}
+
+export function responsesUsage(usage: any): ChatUsage {
+  return chatUsage(
+    usage?.input_tokens ?? 0, usage?.output_tokens ?? 0,
+    usage?.input_tokens_details?.cached_tokens ?? 0, usage?.input_tokens_details?.cache_write_tokens ?? 0,
+    usage?.output_tokens_details?.reasoning_tokens ?? 0,
+  );
+}
+
+function chatUsage(prompt: number, completion: number, cached: number, cacheWrite: number, reasoning: number): ChatUsage {
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: { cached_tokens: cached, cache_write_tokens: cacheWrite },
+    completion_tokens_details: { reasoning_tokens: reasoning },
+    cost: 0,
+  };
+}
+
+export function imageOutput(item: any): ChatImageOutput {
+  return { type: "image_url", image_url: { url: `data:image/${item.output_format ?? "png"};base64,${item.result}` } };
+}
+
+export function anthropicToChat(body: any, options: ChatOutputOptions = {}): ChatCompletion {
   const content: any[] = body.content ?? [];
   const text = content.filter(b => b.type === "text").map(b => b.text).join("");
   const calls = content.filter(b => b.type === "tool_use").map(b => ({
     id: b.id, type: "function" as const, function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) },
   }));
-  return completion(
-    body.id, body.model,
-    { role: "assistant", content: text || null, ...(calls.length ? { tool_calls: calls } : {}) },
-    anthropicFinishReason(body.stop_reason, calls.length > 0),
-    body.usage?.input_tokens ?? 0, body.usage?.output_tokens ?? 0,
-  );
+  const details = options.hideReasoning ? [] : claudeReasoningDetails(content);
+  const reasoning = details.flatMap(d => d.type === "reasoning.text" && d.text ? [d.text] : []).join("\n\n");
+  const message: ChatMessage = {
+    role: "assistant",
+    content: text || null,
+    ...(details.length ? { reasoning: reasoning || null, reasoning_details: details } : {}),
+    ...(calls.length ? { tool_calls: calls } : {}),
+  };
+  return completion(body.id, body.model, PROVIDER_NAMES.anthropic, message,
+    anthropicFinishReason(body.stop_reason, calls.length > 0), body.stop_reason ?? null, anthropicUsage(body.usage));
 }
 
-export function responsesToChat(body: OpenAIResponseCompleted): ChatCompletion {
+export function responsesToChat(body: OpenAIResponseCompleted, options: ChatOutputOptions = {}): ChatCompletion {
   const output: any[] = body.output ?? [];
   const text = output
     .flatMap(o => o.type === "message" ? o.content : [])
@@ -360,21 +544,27 @@ export function responsesToChat(body: OpenAIResponseCompleted): ChatCompletion {
   const calls = output.filter(o => o.type === "function_call").map(o => ({
     id: o.call_id, type: "function" as const, function: { name: o.name, arguments: o.arguments },
   }));
-  return completion(
-    body.id, body.model ?? "",
-    { role: "assistant", content: text || null, ...(calls.length ? { tool_calls: calls } : {}) },
-    responsesFinishReason(body, calls.length > 0),
-    body.usage?.input_tokens ?? 0, body.usage?.output_tokens ?? 0,
-  );
+  const images = output.filter(o => o.type === "image_generation_call" && o.result).map(imageOutput);
+  const reasoning = options.hideReasoning ? { text: "", details: [] } : codexReasoningDetails(output);
+  const message: ChatMessage = {
+    role: "assistant",
+    content: text || null,
+    ...(reasoning.details.length ? { reasoning: reasoning.text || null, reasoning_details: reasoning.details } : {}),
+    ...(calls.length ? { tool_calls: calls } : {}),
+    ...(images.length ? { images } : {}),
+  };
+  return completion(body.id, body.model ?? "", PROVIDER_NAMES.openai, message,
+    responsesFinishReason(body, calls.length > 0), responsesNativeFinishReason(body), responsesUsage(body.usage));
 }
 
-function completion(id: string, model: string, message: ChatMessage, finish: string, prompt: number, output: number): ChatCompletion {
+function completion(id: string, model: string, provider: string, message: ChatMessage, finish: string, nativeFinish: string | null, usage: ChatUsage): ChatCompletion {
   return {
     id,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, message, finish_reason: finish }],
-    usage: { prompt_tokens: prompt, completion_tokens: output, total_tokens: prompt + output },
+    provider,
+    choices: [{ index: 0, message, finish_reason: finish, native_finish_reason: nativeFinish }],
+    usage,
   };
 }
