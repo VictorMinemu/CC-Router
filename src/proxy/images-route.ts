@@ -95,7 +95,8 @@ async function collectImageResponse(upstream: globalThis.Response, res: Response
   try { for await (const event of parseSseJsonEvents(upstream.body)) {
     if (event.response?.usage) usage = usageFrom(event.response.usage);
     if (event.type === "response.output_item.done" && event.item?.type === "image_generation_call") image = event.item;
-    if (event.type === "response.completed") {
+    // response.incomplete is terminal too; the image may already be complete.
+    if (event.type === "response.completed" || event.type === "response.incomplete") {
       completed = true;
       created = event.response?.created_at ?? created;
       usage = usageFrom(event.response?.usage);
@@ -120,7 +121,7 @@ async function streamImageResponse(upstream: globalThis.Response, res: Response)
       const b64 = event.b64_json ?? event.partial_image_b64 ?? event.partial_image;
       if (b64) writeEvent(res, "image_generation.partial_image", { type: "image_generation.partial_image", b64_json: b64, partial_image_index: event.partial_image_index ?? 0 });
     } else if (event.type === "response.output_item.done" && event.item?.type === "image_generation_call") image = event.item;
-    else if (event.type === "response.completed") {
+    else if (event.type === "response.completed" || event.type === "response.incomplete") {
       completed = true;
       usage = usageFrom(event.response?.usage);
       if (!image?.result) throw new Error("Image provider completed without image data");
