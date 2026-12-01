@@ -276,6 +276,7 @@ export class TokenPool {
       weeklyLimitPercent: record.weeklyLimitPercent !== undefined
         ? clampPercent(record.weeklyLimitPercent)
         : ACCOUNT_USER_DEFAULTS.weeklyLimitPercent,
+      diskRefreshToken: record.refreshToken,
     };
     this.accounts.push(account);
     return account;
@@ -287,8 +288,7 @@ export class TokenPool {
    * CRITICAL: mutates `this.accounts` IN PLACE via splice() rather than
    * reassigning it. The server passes the same array reference to
    * `startRefreshLoop()` at startup; reassigning would desynchronize the
-   * refresh loop from the pool, and the loop's `saveAccounts(accounts)` call
-   * would later resurrect the deleted account on disk.
+   * refresh loop from the pool.
    */
   removeAccount(id: string): boolean {
     const idx = this.accounts.findIndex(a => a.id === id);

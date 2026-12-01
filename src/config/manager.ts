@@ -48,33 +48,53 @@ function writeAccountsAtomicToPath(path: string, data: unknown[]): void {
   renameSync(tmp, path);
 }
 
-export function writeAnthropicAccountsPreservingOtherProviders(data: AccountRecord[]): void {
-  ensureConfigDir();
-  const existing = readAccountsRaw() as AccountRecord[];
-  const nonAnthropic = existing.filter(a =>
-    a.provider !== undefined && a.provider !== "anthropic_subscription"
-  );
-  writeAccountsAtomicToPath(ACCOUNTS_PATH, [...data, ...nonAnthropic]);
-}
-
-export function upsertAccountRecord(record: AccountRecord): void {
-  ensureConfigDir();
-  const existing = readAccountsRaw() as AccountRecord[];
+/**
+ * Insert or replace one account record, leaving every other record untouched.
+ * Records match on id and provider (a missing provider means Anthropic).
+ */
+export function upsertAccountRecord(record: AccountRecord, path = ACCOUNTS_PATH): void {
+  if (path === ACCOUNTS_PATH) ensureConfigDir();
+  const existing = readRawFromPath(path) as AccountRecord[];
+  const provider = normalizeAccountProvider(record);
   const next = [
-    ...existing.filter(a => !(a.id === record.id && a.provider === record.provider)),
+    ...existing.filter(a => !(a.id === record.id && normalizeAccountProvider(a) === provider)),
     record,
   ];
-  writeAccountsAtomicToPath(ACCOUNTS_PATH, next);
+  writeAccountsAtomicToPath(path, next);
 }
 
-export function removeAccountRecordById(id: string): AccountRecord | null {
-  ensureConfigDir();
-  const existing = readAccountsRaw() as AccountRecord[];
-  const removed = existing.find(a => a.id === id) ?? null;
+export function removeAccountRecordById(id: string, path = ACCOUNTS_PATH, provider?: AccountProvider): AccountRecord | null {
+  if (path === ACCOUNTS_PATH) ensureConfigDir();
+  const existing = readRawFromPath(path) as AccountRecord[];
+  const matches = (a: AccountRecord) => a.id === id && (provider === undefined || normalizeAccountProvider(a) === provider);
+  const removed = existing.find(matches) ?? null;
   if (!removed) return null;
 
-  writeAccountsAtomicToPath(ACCOUNTS_PATH, existing.filter(a => a.id !== id));
+  writeAccountsAtomicToPath(path, existing.filter(a => !matches(a)));
   return removed;
+}
+
+/**
+ * Read-modify-write of a single record. The proxy and the CLI both write
+ * accounts.json, so nothing may rewrite the whole file from an in-memory copy:
+ * that would undo accounts added, removed or re-authenticated in the meantime.
+ *
+ * Returns false when the record is no longer on disk (removed by the CLI), so a
+ * late token refresh never brings a deleted account back.
+ */
+export function patchAccountRecord(
+  provider: AccountProvider,
+  id: string,
+  patch: Partial<Omit<AccountRecord, "id" | "provider">>,
+  path = ACCOUNTS_PATH,
+): boolean {
+  const records = readRawFromPath(path) as AccountRecord[];
+  const index = records.findIndex(a => a.id === id && normalizeAccountProvider(a) === provider);
+  if (index === -1) return false;
+  const next = [...records];
+  next[index] = { ...records[index], ...patch };
+  writeAccountsAtomicToPath(path, next);
+  return true;
 }
 
 export type AccountProvider = "anthropic_subscription" | "openai_subscription";
@@ -118,9 +138,26 @@ export function loadAccounts(): Account[] {
   return deserialize(readAccountsRaw() as AccountRecord[]);
 }
 
+/**
+ * Parse accounts.json for a live reload. Unlike the loaders above, it throws on
+ * a missing, unreadable or malformed file, so a typo never empties the pool.
+ */
+export function readAccountsFileStrict(path = ACCOUNTS_PATH): {
+  anthropic: Account[];
+  openai: OpenAISubscriptionAccount[];
+} {
+  const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+  if (!Array.isArray(parsed)) throw new Error("accounts.json must contain a JSON array");
+  const records = parsed as AccountRecord[];
+  return { anthropic: deserialize(records), openai: openAIAccountsFromRecords(records) };
+}
+
 /** Load OpenAI ChatGPT/Codex subscription accounts without mixing them into the Anthropic pool. */
 export function loadOpenAIAccounts(path?: string): OpenAISubscriptionAccount[] {
-  const records = readRawFromPath(path ?? ACCOUNTS_PATH) as AccountRecord[];
+  return openAIAccountsFromRecords(readRawFromPath(path ?? ACCOUNTS_PATH) as AccountRecord[]);
+}
+
+function openAIAccountsFromRecords(records: AccountRecord[]): OpenAISubscriptionAccount[] {
   return records
     .filter(a => a.provider === "openai_subscription")
     .map(a => ({
@@ -130,23 +167,9 @@ export function loadOpenAIAccounts(path?: string): OpenAISubscriptionAccount[] {
       refreshToken: a.refreshToken,
       expiresAt: a.expiresAt,
       enabled: a.enabled !== false,
+      healthy: true,
+      diskRefreshToken: a.refreshToken,
     }));
-}
-
-export function saveOpenAIAccounts(accounts: OpenAISubscriptionAccount[]): void {
-  ensureConfigDir();
-  const existing = readAccountsRaw() as AccountRecord[];
-  const nonOpenAI = existing.filter(a => a.provider !== "openai_subscription");
-  const records: AccountRecord[] = accounts.map(a => ({
-    id: a.id,
-    provider: "openai_subscription",
-    accessToken: a.accessToken,
-    refreshToken: a.refreshToken,
-    expiresAt: a.expiresAt,
-    scopes: ["openid", "profile", "email", "offline_access"],
-    enabled: a.enabled,
-  }));
-  writeAccountsAtomicToPath(ACCOUNTS_PATH, [...nonOpenAI, ...records]);
 }
 
 // ─── Proxy config (password, future settings) ─────────────────────────────────
@@ -267,6 +290,7 @@ function deserialize(records: AccountRecord[]): Account[] {
     weeklyLimitPercent: a.weeklyLimitPercent !== undefined
       ? clampPercent(a.weeklyLimitPercent)
       : ACCOUNT_USER_DEFAULTS.weeklyLimitPercent,
+    diskRefreshToken: a.refreshToken,
   }));
 }
 

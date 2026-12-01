@@ -10,8 +10,8 @@ import {
 } from "../utils/token-extractor.js";
 import { validateToken } from "../utils/token-validator.js";
 import { writeClaudeSettings, readClaudeProxySettings } from "../utils/claude-config.js";
-import { saveAccounts } from "../proxy/token-refresher.js";
-import { loadAccounts, accountsFileExists, readConfig, writeConfig, generateProxySecret, type ClientConfig } from "../config/manager.js";
+import { loadAccounts, accountsFileExists, readConfig, writeConfig, generateProxySecret, serialize, upsertAccountRecord, removeAccountRecordById, type ClientConfig } from "../config/manager.js";
+import { createClaudeLoginRequest, exchangeClaudeAuthCode, parseClaudeAuthCode } from "../providers/anthropic/oauth-login.js";
 import { PROXY_PORT } from "../config/paths.js";
 import type { Account, OAuthTokens } from "../proxy/types.js";
 import { DEFAULT_RATE_LIMITS, ACCOUNT_USER_DEFAULTS } from "../proxy/types.js";
@@ -42,22 +42,77 @@ export function registerSetup(program: Command): void {
 
 // ─── Shared single-account setup (also used by `accounts add`) ───────────────
 
-export async function setupSingleAccount(index: number): Promise<Account | null> {
-  type ExtractionMethod = "keychain" | "credentials" | "manual";
+export type ClaudeAccountMethod = "login" | "keychain" | "credentials" | "manual";
 
-  const choices: { name: string; value: ExtractionMethod }[] = [];
-  if (isMacos()) {
-    choices.push({ name: "Extract automatically from macOS Keychain  (recommended)", value: "keychain" });
+/**
+ * Sign in with a code: open the URL on any device, paste the code back.
+ * Works over SSH and gives the router its own grant (see oauth-login.ts).
+ */
+export async function loginClaudeWithCode(): Promise<{ tokens: OAuthTokens; email?: string } | null> {
+  const request = createClaudeLoginRequest();
+  console.log(chalk.bold("\n  1. Open this URL on any device and sign in with the Claude account to add:"));
+  console.log(`     ${chalk.cyan(request.url)}`);
+  console.log(chalk.bold("  2. Click Authorize, copy the code the page shows and paste it below.\n"));
+
+  const pasted = await input({
+    message: "Code:",
+    validate: (v) => v.trim().length > 0 || "Paste the code shown after authorizing",
+  });
+
+  try {
+    const code = parseClaudeAuthCode(pasted, request.state);
+    process.stdout.write(chalk.gray("  Exchanging the code for tokens... "));
+    const result = await exchangeClaudeAuthCode({ code, codeVerifier: request.codeVerifier, state: request.state });
+    console.log(chalk.green("✓") + (result.email ? chalk.gray(` (${result.email})`) : ""));
+    return result;
+  } catch (err) {
+    console.log(chalk.red("✗"));
+    console.log(chalk.yellow(`  ${(err as Error).message}`));
+    return null;
   }
-  choices.push({ name: "Read from ~/.claude/.credentials.json", value: "credentials" });
+}
+
+function idFromEmail(email: string | undefined): string | undefined {
+  const local = email?.split("@")[0]?.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return local ? `claude-${local}` : undefined;
+}
+
+export async function setupSingleAccount(
+  index: number,
+  opts: { method?: ClaudeAccountMethod; id?: string } = {},
+): Promise<Account | null> {
+  type ExtractionMethod = ClaudeAccountMethod;
+
+  const choices: { name: string; value: ExtractionMethod }[] = [
+    { name: "Sign in with a code — open a link on any device  (recommended, works on servers)", value: "login" },
+  ];
+  if (isMacos()) {
+    choices.push({ name: "Copy Claude Code's login from the macOS Keychain", value: "keychain" });
+  }
+  choices.push({ name: "Copy Claude Code's login from ~/.claude/.credentials.json", value: "credentials" });
   choices.push({ name: "Paste tokens manually", value: "manual" });
 
-  const method = await select<ExtractionMethod>({
-    message: "How do you want to add the tokens?",
+  const method = opts.method ?? await select<ExtractionMethod>({
+    message: "How do you want to add the account?",
     choices,
   });
 
   let tokens: OAuthTokens | null = null;
+  let email: string | undefined;
+
+  if (method === "login") {
+    const result = await loginClaudeWithCode();
+    if (!result) return null;
+    tokens = result.tokens;
+    email = result.email;
+  }
+
+  if (method === "keychain" || method === "credentials") {
+    console.log(chalk.yellow(
+      "  Note: this shares Claude Code's login. Refresh tokens rotate, so once the router refreshes,\n" +
+      "  Claude Code on that machine is signed out (and vice versa). Use \"Sign in with a code\" to avoid this.",
+    ));
+  }
 
   if (method === "keychain") {
     process.stdout.write(chalk.gray("  Extracting from Keychain... "));
@@ -72,7 +127,7 @@ export async function setupSingleAccount(index: number): Promise<Account | null>
       console.log(chalk.gray("  Make sure Claude Code is logged in: run `claude login` first."));
       const retry = await confirm({ message: "Try another extraction method?", default: true });
       if (!retry) return null;
-      return setupSingleAccount(index);
+      return setupSingleAccount(index, { id: opts.id });
     }
   }
 
@@ -97,8 +152,8 @@ export async function setupSingleAccount(index: number): Promise<Account | null>
 
   if (!tokens) return null;
 
-  const defaultId = `max-account-${index}`;
-  const accountId = await input({
+  const defaultId = idFromEmail(email) ?? `max-account-${index}`;
+  const accountId = opts.id ?? await input({
     message: "Account ID (press Enter to accept default):",
     default: defaultId,
     validate: (v) => /^[a-zA-Z0-9_-]+$/.test(v) || "Only letters, numbers, _ and - allowed",
@@ -247,7 +302,13 @@ export async function runSetupWizard({ addMode }: { addMode: boolean }): Promise
 
   console.log(chalk.bold(`\n${"━".repeat(40)}\n  Saving\n${"━".repeat(40)}\n`));
 
-  saveAccounts(merged);
+  // A full (non --add) setup replaces the Claude accounts; OpenAI accounts are kept.
+  if (hasExisting && !addMode) {
+    for (const old of loadAccounts()) {
+      if (!merged.some(a => a.id === old.id)) removeAccountRecordById(old.id, undefined, "anthropic_subscription");
+    }
+  }
+  for (const record of serialize(merged)) upsertAccountRecord(record);
   console.log(chalk.green(`  ✓ ${merged.length} account(s) saved to ~/.cc-router/accounts.json`));
 
   void trackEvent("setup_completed", { account_count: merged.length });

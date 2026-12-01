@@ -33,7 +33,7 @@ client.images.generate(model="gpt-image-2.5-flare", prompt="A lighthouse at dawn
 - **Rate limit awareness** — detects 429/529 responses and coolsdown accounts; picks the least-loaded one
 - **Client mode** — connect to a remote CC-Router from any machine with one command (`cc-router client connect <url>`)
 - **Claude Desktop support** — route Cowork / Agent-mode traffic through CC-Router via mitmproxy interception (macOS, Windows, Linux)
-- **Guided setup wizard** — interactive `cc-router setup` extracts tokens from Keychain or credentials file, configures everything
+- **Guided setup wizard** — `cc-router setup` signs accounts in with a code (works on headless servers) and configures everything
 - **Live dashboard** — real-time terminal UI showing account health, request counts, token usage, recent activity
 - **Proxy authentication** — optional Bearer / x-api-key secret for internet-exposed deployments
 - **Auto-update** — patch/minor releases install automatically (opt-out available)
@@ -241,45 +241,50 @@ cc-router --version
 
 ---
 
-## Setup by platform
+## Adding accounts
 
-### macOS
-
-cc-router can extract OAuth tokens directly from the macOS Keychain — no manual copy-pasting needed.
+### Claude — sign in with a code (any platform, works on servers)
 
 ```bash
-cc-router setup
-# Select "Extract automatically from macOS Keychain"
+cc-router accounts login
 ```
 
-For multiple accounts, you need to switch accounts in Claude Code between extractions:
-```bash
-# Account 1 is already logged in — run setup and extract
-cc-router setup
+The CLI prints a link. Open it on **any** device (your phone or laptop is fine; the
+server needs no browser), sign in with the Claude account to add, click **Authorize**
+and paste the code the page shows back into the terminal. Repeat for each account.
 
-# To add account 2:
-claude logout && claude login   # log in with account 2
-cc-router setup --add           # extract and merge
-claude logout && claude login   # log back in with account 1
-```
+The router gets its **own** login this way. Copying Claude Code's login (Keychain or
+`~/.claude/.credentials.json`, still offered by `cc-router setup`) shares one refresh
+token between two programs; refresh tokens rotate, so whichever refreshes first signs
+the other out.
 
-### Linux
-
-Tokens are read from `~/.claude/.credentials.json`:
-```bash
-cc-router setup
-# Select "Read from ~/.claude/.credentials.json"
-```
-
-Make sure Claude Code is installed and you have run `claude login` at least once.
-
-### Windows
-
-Same as Linux — tokens are read from `~/.claude/.credentials.json` (Windows path: `%USERPROFILE%\.claude\.credentials.json`).
+### OpenAI (ChatGPT/Codex) — device code
 
 ```bash
-cc-router setup
+cc-router accounts login-openai
 ```
+
+Open the printed URL on any device and enter the code.
+
+### Changes apply live
+
+The proxy reloads `accounts.json` within a few seconds when it changes. `accounts login`,
+`login-openai`, `remove` and edits to the file take effect **without a restart**, and the
+proxy never rewrites the file from memory, so it cannot bring back an account you removed.
+
+### When an account says "needs login"
+
+`cc-router accounts list` shows `✗ needs login` when the provider rejected the refresh token
+(revoked, or used by another program). Sign in again under the same id; the running proxy
+picks up the new tokens and keeps the account's settings:
+
+```bash
+cc-router accounts login --id <id>          # Claude
+cc-router accounts login-openai --id <id>   # OpenAI
+```
+
+An access token past its expiry is normal and shows as `refresh due`; it is renewed on the
+next request.
 
 ---
 
@@ -311,9 +316,10 @@ cc-router logs               View proxy logs (background mode)
 cc-router logs -f            Follow log output in real time
 cc-router logs --lines 100   Show last 100 lines
 
-cc-router accounts list      List configured accounts (live stats if proxy is running)
-cc-router accounts add       Add an account interactively
-cc-router accounts login-openai  Sign in to OpenAI subscription auth with device code
+cc-router accounts list      List accounts, their health and how to fix a failing one
+cc-router accounts login [--id <id>]  Sign in to a Claude account with a code (works over SSH)
+cc-router accounts add       Add a Claude account (code login, or copy Claude Code's login)
+cc-router accounts login-openai [--id <id>]  Sign in to an OpenAI subscription with a device code
 cc-router accounts add-openai  Add an OpenAI subscription account manually (experimental)
 cc-router accounts remove <id>  Remove a Claude or OpenAI account
 
@@ -662,7 +668,7 @@ Recommended OpenAI subscription login:
 cc-router accounts login-openai
 ```
 
-This uses the Codex device-code auth flow: the CLI prints a verification URL and one-time code, you approve the login in your browser, and CC-Router saves the resulting OpenAI subscription account record.
+This uses the Codex device-code auth flow: the CLI prints a verification URL and one-time code, you approve the login in your browser, and CC-Router saves the resulting OpenAI subscription account record. A running proxy loads it within a few seconds; pass `--id <id>` to re-authenticate an existing account.
 
 Manual account entry is also available for debugging:
 
