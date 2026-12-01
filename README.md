@@ -1,7 +1,16 @@
 # CC-Router
 
-**Local multi-account router for Claude Max and OpenAI ChatGPT/Codex subscriptions.**  
-Distribute Claude Code requests across Claude subscriptions, and expose an OpenAI Responses-compatible route for Codex CLI through the same proxy.
+**Turn your Claude and ChatGPT subscriptions into one OpenAI-compatible API.**  
+CC-Router is a self-hosted, OpenRouter-style gateway: point any OpenAI SDK at it, pick `anthropic/...` or `openai/...` as the model, and the request runs on your own Claude Max or ChatGPT Plus/Pro subscription. It also routes Claude Code and Codex CLI across several accounts.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:3456/v1", api_key="ccr_...")
+client.chat.completions.create(model="anthropic/claude-sonnet-4-6", messages=[{"role": "user", "content": "Hi"}])
+client.chat.completions.create(model="openai/gpt-5-codex", messages=[{"role": "user", "content": "Hi"}])
+client.images.generate(model="gpt-image-2.5-flare", prompt="A lighthouse at dawn")
+```
 
 [![npm](https://img.shields.io/npm/v/ai-cc-router)](https://www.npmjs.com/package/ai-cc-router)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -10,6 +19,11 @@ Distribute Claude Code requests across Claude subscriptions, and expose an OpenA
 
 ### Features
 
+- **OpenAI-compatible API, OpenRouter-style** — `/v1/chat/completions`, `/v1/models` and `/v1/images/generations` on top of your subscriptions; works with the official OpenAI SDKs and any tool that accepts a custom `base_url` ([details](#openai-compatible-gateway))
+- **One API, two providers** — the `model` prefix picks the provider: `anthropic/*` runs on a Claude subscription, `openai/*` on a ChatGPT/Codex subscription
+- **Full Chat Completions surface** — streaming with usage, function tools, image input (URLs and base64), JSON mode and JSON schema
+- **Image generation** — OpenAI Images API, including streamed partial images, served by your ChatGPT subscription
+- **Per-service API keys with token quotas** — issue a `ccr_` key per service with 5-hour, 7-day and 30-day limits; revoke or change limits live
 - **Round-robin token rotation** — distribute requests across 2-20 Claude Max accounts automatically
 - **Multi-provider routing** — route `openai/*` models to OpenAI ChatGPT/Codex subscription accounts and Claude models to Claude subscriptions
 - **Transparent Claude proxy** — Claude Code works normally; streaming, thinking, tool use, prompt caching all pass through
@@ -23,12 +37,12 @@ Distribute Claude Code requests across Claude subscriptions, and expose an OpenA
 - **Proxy authentication** — optional Bearer / x-api-key secret for internet-exposed deployments
 - **Auto-update** — patch/minor releases install automatically (opt-out available)
 - **Multiple deployment modes** — background daemon, native OS auto-start (launchd/systemd), foreground, Docker Compose
-- **Cross-platform** — macOS, Linux, Windows; Node.js 20+
+- **Cross-platform** — macOS, Linux, Windows; Node.js 22.13+ (or 23.4+)
 
 ---
 
 > **Warning**  
-> Read the [disclaimer](#disclaimer) before using this tool.
+> CC-Router is an unofficial tool, not affiliated with Anthropic or OpenAI. Using a subscription through it, and especially as an API for other services, may break the provider's terms and can get accounts limited or banned. You use it entirely at your own risk — read the [disclaimer](#disclaimer) first.
 
 ---
 
@@ -358,9 +372,21 @@ key, so upgrading breaks nothing.
 
 ### OpenAI-compatible gateway
 
-CC-Router exposes an OpenRouter-style Chat Completions endpoint backed by the
-connected Claude Max and ChatGPT subscriptions. Select the provider with the
-model id; the same API key and quota apply to both.
+CC-Router exposes an OpenRouter-style API backed by the connected Claude Max
+and ChatGPT subscriptions. Any OpenAI client works: set `base_url` to the router
+and use a `ccr_` key (see [API keys and quotas](#api-keys-and-quotas)). The model
+id picks the provider, and the same key and quota apply to both.
+
+| Model id | Runs on |
+| --- | --- |
+| `anthropic/<model>` (e.g. `anthropic/claude-sonnet-4-6`) | a connected Claude subscription |
+| `openai/<model>` (e.g. `openai/gpt-5-codex`) | a connected ChatGPT/Codex subscription |
+| `openai/default` | the default OpenAI model set with `cc-router models set` |
+
+Requests leave the router shaped like Claude Code or Codex traffic, which is
+what the subscription backends accept. When several accounts are connected, the
+router rotates requests across them; Claude accounts that hit a rate limit are
+skipped until they cool down.
 
 ```python
 from openai import OpenAI
@@ -386,6 +412,32 @@ for chunk in client.chat.completions.create(
 ```
 
 Discover available subscription models with `GET /v1/models`.
+
+#### Compatibility
+
+| Feature | Claude (`anthropic/*`) | ChatGPT (`openai/*`) |
+| --- | --- | --- |
+| Text, system and developer messages | ✓ | ✓ |
+| Streaming (`stream`, `stream_options.include_usage`) | ✓ | ✓ |
+| Function tools, parallel calls, tool results | ✓ | ✓ |
+| `tool_choice: "auto"` / `"none"` | ✓ | ✓ |
+| `tool_choice: "required"` or a named function | emulated ¹ | ✓ |
+| `response_format` `json_object` / `json_schema` | emulated ¹ | ✓ |
+| Image input (`image_url`: http(s) or base64) | ✓ | ✓ |
+| `max_tokens` / `max_completion_tokens` | ✓ | ✓ |
+| `temperature`, `top_p` | ✓ | ignored ² |
+| Image generation (`/v1/images/generations`) | — | ✓ |
+| `n` > 1 | — | — |
+
+¹ Claude subscriptions reject forced tool choice and native structured output,
+so the router asks the model for it in the system prompt instead. It works
+reliably in practice but is not a hard guarantee; the response carries
+`x-cc-router-emulated-params` naming what was emulated.  
+² The Codex backend rejects sampling parameters, so they are dropped and listed
+in the `x-cc-router-ignored-params` response header.
+
+Prompt-cache tokens are reported in `usage` and count toward the key's quota.
+A response cut off by the token limit ends with `finish_reason: "length"`.
 
 Multimodal user messages accept OpenAI `text` and `image_url` content parts.
 Remote `http(s)` images and base64 data URLs (`jpeg`, `png`, `gif`, `webp`)
@@ -796,12 +848,13 @@ Check status anytime: `cc-router telemetry status`.
 
 ## Disclaimer
 
-> CC-Router uses the OAuth tokens of your own Claude Max subscriptions.
+> **CC-Router is an independent, unofficial project.** It is not affiliated with, endorsed by, or supported by Anthropic or OpenAI. "Claude", "ChatGPT", "Codex" and related names are trademarks of their respective owners.
 >
-> **Read Anthropic's Terms of Service before using this tool.**  
-> Using multiple Max subscriptions to increase throughput may violate the ToS. Anthropic has been known to ban accounts for unusual OAuth usage patterns.
+> CC-Router uses the OAuth tokens of your own Claude and ChatGPT subscriptions. Its OpenAI-compatible API sends that traffic in the form the subscription backends expect from Claude Code and Codex. **Read Anthropic's and OpenAI's terms of service before using it.** Subscriptions are generally licensed for personal, interactive use: serving them as an API to other services, sharing them between people, or pooling several to increase throughput may violate those terms. Both providers can limit, suspend or ban accounts for usage they consider abnormal, and they can change their backends at any time, which may break this software without notice.
 >
-> The authors are not responsible for any account bans, loss of access, or other consequences resulting from the use of this software. Use at your own risk.
+> **You are solely responsible for how you use CC-Router** — including compliance with the providers' terms, with the law, and with any data-protection obligations for the content you send through it, and for securing any instance you expose to a network.
+>
+> The software is provided "as is", without warranty of any kind (see the [MIT License](LICENSE)). The authors and contributors accept no liability for account bans or suspensions, loss of access or of subscription fees, unexpected charges, data loss or leaks, service interruptions, incorrect model output, or any other damage or consequence arising from the use of this software. **Use it at your own risk.**
 
 ---
 
