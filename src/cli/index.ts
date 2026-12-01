@@ -5,9 +5,9 @@ process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
   if (text.includes("SQLite is an experimental feature")) return;
   return (emitWarning as (...args: unknown[]) => void)(warning, ...rest);
 }) as typeof process.emitWarning;
-const [major, minor] = process.versions.node.split(".").map(Number);
-if (major! < 22 || (major === 22 && minor! < 5)) {
-  console.error(`CC-Router requires Node >= 22.5 (found ${process.versions.node}).`);
+const { MIN_NODE_DESCRIPTION, supportsUnflaggedSqlite } = await import("../utils/node-version.js");
+if (!supportsUnflaggedSqlite(process.versions.node)) {
+  console.error(`CC-Router requires Node ${MIN_NODE_DESCRIPTION} (found ${process.versions.node}).`);
   console.error("Key quotas and the admin panel rely on the built-in node:sqlite module.");
   process.exit(1);
 }

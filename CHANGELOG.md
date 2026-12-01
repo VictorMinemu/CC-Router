@@ -2,7 +2,7 @@
 
 ### Breaking
 
-- **Node >= 22.5 is now required.** Key quotas and usage history are stored with
+- **Node >= 22.13 (or >= 23.4) is now required.** Key quotas and usage history are stored with
   the built-in `node:sqlite` module. Node 20 is no longer supported.
 
 ### Added

@@ -353,7 +353,7 @@ Quota changes made from the CLI take effect when the proxy restarts.
 **The existing shared `proxySecret` keeps working**, treated as an unlimited
 key, so upgrading breaks nothing.
 
-**Requires Node >= 22.5** for the built-in `node:sqlite` module.
+**Requires Node >= 22.13 (or >= 23.4)**, where the built-in `node:sqlite` module needs no flag.
 
 ### OpenAI-compatible gateway
 
