@@ -23,6 +23,7 @@ describe("mountModelsRoute", () => {
       data: [
         { id: "anthropic/claude-sonnet-4-6", object: "model", owned_by: "anthropic_subscription" },
         { id: "openai/gpt-5-codex", object: "model", owned_by: "openai_subscription" },
+        { id: "openai/gpt-image-2.5-flare", object: "model", owned_by: "openai_subscription", architecture: { output_modalities: ["image"] } },
       ],
     });
   });
@@ -69,6 +70,7 @@ describe("mountModelsRoute", () => {
       "anthropic/claude-sonnet-4-6",
       "openai/codex",
       "openai/gpt-5-codex",
+      "openai/gpt-image-2.5-flare",
       "sonnet",
     ]);
   });
@@ -89,9 +91,7 @@ describe("mountModelsRoute", () => {
 
     const body = await getJson(app, "/v1/models");
 
-    expect(body.data).toEqual([
-      { id: "openai/gpt-5-codex", object: "model", owned_by: "openai_subscription" },
-    ]);
+    expect(ids(body.data)).toEqual(["openai/gpt-5-codex", "openai/gpt-image-2.5-flare"]);
     expect(prepare).toHaveBeenCalledTimes(2);
     expect(fetchOpenAIModels).toHaveBeenCalledTimes(1);
     expect(fetchOpenAIModels.mock.calls[0][0].id).toBe("ready");
@@ -109,9 +109,7 @@ describe("mountModelsRoute", () => {
 
     const body = await getJson(app, "/v1/models");
 
-    expect(body.data).toEqual([
-      { id: "anthropic/claude-sonnet-4-6", object: "model", owned_by: "anthropic_subscription" },
-    ]);
+    expect(ids(body.data)).toEqual(["anthropic/claude-sonnet-4-6"]);
   });
 
   it("returns discovered models with current routing from the management endpoint", async () => {
@@ -130,18 +128,17 @@ describe("mountModelsRoute", () => {
 
     const body = await getJson(app, "/cc-router/models");
 
-    expect(body).toEqual({
-      routing: {
-        anthropicDefaultModel: "claude-sonnet-4-6",
-        openAIDefaultModel: "gpt-5-codex",
-      },
-      models: [
-        { id: "anthropic/claude-sonnet-4-6", object: "model", owned_by: "anthropic_subscription" },
-        { id: "claude/default", object: "model", owned_by: "anthropic_subscription" },
-        { id: "openai/default", object: "model", owned_by: "openai_subscription" },
-        { id: "openai/gpt-5-codex", object: "model", owned_by: "openai_subscription" },
-      ],
+    expect(body.routing).toEqual({
+      anthropicDefaultModel: "claude-sonnet-4-6",
+      openAIDefaultModel: "gpt-5-codex",
     });
+    expect(body.models.map((m: any) => [m.id, m.owned_by])).toEqual([
+      ["anthropic/claude-sonnet-4-6", "anthropic_subscription"],
+      ["claude/default", "anthropic_subscription"],
+      ["openai/default", "openai_subscription"],
+      ["openai/gpt-5-codex", "openai_subscription"],
+      ["openai/gpt-image-2.5-flare", "openai_subscription"],
+    ]);
   });
 
   it("updates model routing from the management endpoint", async () => {
@@ -175,6 +172,10 @@ describe("mountModelsRoute", () => {
     expect(routing).toEqual(body.routing);
   });
 });
+
+function ids(models: Array<{ id: string }>): string[] {
+  return models.map(model => model.id);
+}
 
 async function getJson(app: express.Express, path: string): Promise<any> {
   return requestJson(app, path, { method: "GET" });

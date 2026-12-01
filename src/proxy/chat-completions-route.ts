@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "crypto";
 import express, { type Express, type Request, type Response } from "express";
 import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
+import type { ModelCatalog } from "../providers/model-catalog.js";
 import { selectRoute } from "../providers/route-selector.js";
 import {
   anthropicToChat,
@@ -12,6 +13,7 @@ import {
   droppedParams,
   emulatedStopSequences,
   imageOutput,
+  wantsImageOutput,
   PROVIDER_NAMES,
   responsesToChat,
   responsesUsage,
@@ -50,6 +52,11 @@ export interface ChatCompletionsOptions {
   forwardAnthropic?: Forward;
   forwardOpenAI?: Forward;
   modelRouting?: ModelRoutingConfig;
+  /**
+   * Live provider catalog. When set, model ids are resolved and checked
+   * against it, and unknown ones are rejected before reaching a provider.
+   */
+  catalog?: ModelCatalog;
   onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
   /**
    * Every Anthropic response status, so the account pool can apply the same
@@ -79,9 +86,19 @@ const defaultOpenAI: Forward = ({ body, account, stream, headers }) =>
 
 export function mountChatCompletionsRoute(app: Express, opts: ChatCompletionsOptions): void {
   app.post("/v1/chat/completions", express.json({ limit: "50mb" }), async (req, res) => {
-    const request = req.body as ChatCompletionRequest;
+    let request = req.body as ChatCompletionRequest;
     let provider: Provider = "anthropic";
     try {
+      if (opts.catalog && request && typeof request.model === "string") {
+        const resolved = await opts.catalog.resolve(request.model);
+        if (!resolved.ok) {
+          return openAIError(res, resolved.status, resolved.message, "invalid_request_error", {
+            reason: resolved.code,
+            ...(resolved.suggestions.length ? { suggestions: resolved.suggestions } : {}),
+          });
+        }
+        request = { ...request, model: resolved.publicId };
+      }
       const validation = validateChatCompletionRequest(request);
       if (validation) return openAIError(res, 400, validation, "invalid_request_error");
       const route = selectRoute(request.model, opts.modelRouting);
@@ -129,7 +146,8 @@ export function mountChatCompletionsRoute(app: Express, opts: ChatCompletionsOpt
         }
         const stops = emulatedStopSequences(request, "openai");
         declare(res, "x-cc-router-emulated-params", stops.length ? ["stop"] : []);
-        const body = chatToResponses(request, opts.modelRouting);
+        const imageDriver = opts.catalog && wantsImageOutput(request) ? await opts.catalog.imageDriverModel() : undefined;
+        const body = chatToResponses(request, opts.modelRouting, imageDriver);
         const upstream = await (opts.forwardOpenAI ?? defaultOpenAI)({
           body, headers: codexHeaders(account, sessionId), account, stream: request.stream === true,
         });

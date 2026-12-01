@@ -25,6 +25,7 @@ import type { OpenAISubscriptionAccount } from "../providers/openai/token-refres
 import { mountResponsesRoutes } from "./responses-server.js";
 import { mountMessagesCrossProviderRoute } from "./messages-cross-route.js";
 import { mountModelsRoute } from "./models-server.js";
+import { ModelCatalog } from "../providers/model-catalog.js";
 import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
 import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
@@ -584,7 +585,24 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
 
   app.use("/cc-router/accounts", accountsRouter);
 
+  const prepareAnthropicAccount = async (account: Account): Promise<boolean> => {
+    if (!needsRefresh(account)) return true;
+    const ready = await refreshAccountToken(account);
+    if (ready) saveAccounts(pool.getAll());
+    return ready;
+  };
+
+  // One live catalog: /v1/models lists it and every gateway route checks model ids against it.
+  const catalog = new ModelCatalog({
+    getAnthropicAccounts: () => pool.getAll(),
+    getOpenAIAccounts: () => openAIAccounts,
+    prepareAnthropicAccount,
+    prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
+    getModelRouting: () => modelRouting,
+  });
+
   mountModelsRoute(app, {
+    catalog,
     getAnthropicAccounts: () => pool.getAll(),
     getOpenAIAccounts: () => openAIAccounts,
     getModelRouting: () => modelRouting,
@@ -666,14 +684,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       try { return pool.getNext(); } catch { return null; }
     },
     getOpenAIAccount: pickOpenAIAccount,
-    prepareAnthropicAccount: async (account) => {
-      if (!needsRefresh(account)) return true;
-      const ready = await refreshAccountToken(account);
-      if (ready) saveAccounts(pool.getAll());
-      return ready;
-    },
+    prepareAnthropicAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
+    catalog,
     onUsage: recordGatewayUsage,
     onAnthropicStatus: (account, status, details) => {
       noteAnthropicAccountStatus(account, status, details.retryAfterSeconds);
@@ -686,6 +700,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
+    catalog,
     onUsage: recordGatewayUsage,
   });
 
@@ -693,6 +708,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
+    catalog,
     onUsage: recordGatewayUsage,
   });
 
@@ -700,6 +716,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
+    catalog,
     onUsage: recordGatewayUsage,
   });
 

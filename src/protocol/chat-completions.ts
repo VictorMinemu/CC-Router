@@ -407,7 +407,8 @@ function responsesFormat(req: ChatCompletionRequest): NonNullable<OpenAIResponse
   return { type: format.type };
 }
 
-export function chatToResponses(req: ChatCompletionRequest, routing: ModelRoutingConfig = {}): OpenAIResponsesRequest {
+/** `imageDriver` is the chat model that runs the image tool when the client names an image model. */
+export function chatToResponses(req: ChatCompletionRequest, routing: ModelRoutingConfig = {}, imageDriver?: string): OpenAIResponsesRequest {
   const instructions = req.messages
     .filter(m => isInstructionRole(m.role))
     .map(m => textContent(m.content))
@@ -437,7 +438,7 @@ export function chatToResponses(req: ChatCompletionRequest, routing: ModelRoutin
     // An image model id (openai/gpt-image-*) picks the image tool's model; a
     // chat model then drives it.
     const imageModel = isImageModel(model) ? model : DEFAULT_IMAGE_MODEL;
-    if (isImageModel(model)) model = routing.openAIDefaultModel ?? DEFAULT_IMAGE_DRIVER_MODEL;
+    if (isImageModel(model)) model = imageDriver ?? routing.openAIDefaultModel ?? DEFAULT_IMAGE_DRIVER_MODEL;
     tools.push({ type: "image_generation", model: imageModel, output_format: "png" });
     toolChoice ??= { type: "image_generation" };
   }

@@ -11,6 +11,8 @@ export interface ModelRoutingConfig {
   openAIDefaultModel?: string;
   anthropicAliases?: Record<string, string>;
   openAIAliases?: Record<string, string>;
+  /** Image models the Codex image tool accepts; the provider does not list them. */
+  imageModels?: string[];
 }
 
 const CLAUDE_ALIASES: Record<string, string> = {
