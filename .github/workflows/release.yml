@@ -11,15 +11,21 @@ jobs:
     name: Publish to npm
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      # OIDC token for npm trusted publishing (no NPM_TOKEN secret needed)
+      id-token: write
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm >= 11.5.1
+      - name: Update npm
+        run: npm install -g npm@11
 
       - name: Install dependencies
         run: npm ci
@@ -33,7 +39,7 @@ jobs:
       - name: Test
         run: npm test
 
+      # Authenticates through the trusted publisher configured on npmjs.com
+      # (VictorMinemu/CC-Router, release.yml) and adds provenance.
       - name: Publish
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -44,3 +44,6 @@ coverage/
 
 # Temp files
 *.tmp
+
+# Playwright MCP snapshots
+.playwright-mcp/
