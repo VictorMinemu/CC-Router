@@ -1,3 +1,16 @@
+## 0.8.1 (2026-12-01)
+
+### Fixed
+
+- **Streaming from an OpenAI model through `/v1/messages` returned an empty answer to
+  Anthropic SDK clients such as Claude Code.** The stream had no SSE `event:` names,
+  which the SDKs require. Each event is now named after its type.
+- A bare OpenAI model id or alias (`gpt-6.2-sol`, `codex`) sent to `/v1/messages`
+  with no Claude account connected went to the empty Claude pool and failed with
+  `token pool is empty`. It now goes to OpenAI.
+- Requests served by OpenAI accounts now count toward the request, error and token
+  totals in `/cc-router/health` and the dashboard.
+
 ## 0.8.0 (2026-12-01)
 
 ### Added
