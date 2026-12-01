@@ -21,10 +21,9 @@ import {
   ensureConfigDir,
   accountsFileExists,
   writeAccountsAtomic,
-  writeAnthropicAccountsPreservingOtherProviders,
+  patchAccountRecord,
   upsertAccountRecord,
   removeAccountRecordById,
-  saveOpenAIAccounts,
   migrateLegacyAccountProviders,
   setProviderAccountsEnabled,
   serialize,
@@ -199,34 +198,50 @@ describe("setProviderAccountsEnabled", () => {
   });
 });
 
-describe("writeAnthropicAccountsPreservingOtherProviders", () => {
-  it("replaces Anthropic records while preserving OpenAI subscription records", () => {
-    writeAccountsAtomic([
-      sampleRecord,
-      {
-        id: "openai-victor",
-        provider: "openai_subscription",
-        accessToken: "openai-access",
-        refreshToken: "openai-refresh",
-        expiresAt: 1999999999000,
-        scopes: ["openid", "profile", "email", "offline_access"],
-      },
-    ]);
+describe("patchAccountRecord", () => {
+  const openAIRecord = {
+    id: "openai-victor",
+    provider: "openai_subscription" as const,
+    accessToken: "openai-access",
+    refreshToken: "openai-refresh",
+    expiresAt: 1999999999000,
+    scopes: ["openid", "profile", "email", "offline_access"],
+  };
 
-    writeAnthropicAccountsPreservingOtherProviders([
-      {
-        ...sampleRecord,
-        id: "max-account-updated",
-        accessToken: "sk-ant-oat01-updated",
-      },
-    ]);
+  it("updates only the matching record and leaves every other record as it is on disk", () => {
+    const added = { ...sampleRecord, id: "added-by-cli", accessToken: "sk-ant-oat01-cli" };
+    writeAccountsAtomic([sampleRecord, openAIRecord, added]);
 
+    const ok = patchAccountRecord("anthropic_subscription", sampleRecord.id, {
+      accessToken: "sk-ant-oat01-rotated",
+      refreshToken: "sk-ant-ort01-rotated",
+    });
+
+    expect(ok).toBe(true);
     const parsed = JSON.parse(fs.readFileSync(accountsPath(), "utf-8"));
-    expect(parsed.map((record: { id: string }) => record.id)).toEqual([
-      "max-account-updated",
-      "openai-victor",
+    expect(parsed).toEqual([
+      { ...sampleRecord, accessToken: "sk-ant-oat01-rotated", refreshToken: "sk-ant-ort01-rotated" },
+      openAIRecord,
+      added,
     ]);
-    expect(parsed[1].provider).toBe("openai_subscription");
+  });
+
+  it("does not recreate a record that was removed from disk", () => {
+    writeAccountsAtomic([openAIRecord]);
+
+    const ok = patchAccountRecord("anthropic_subscription", sampleRecord.id, { accessToken: "late-refresh" });
+
+    expect(ok).toBe(false);
+    expect(JSON.parse(fs.readFileSync(accountsPath(), "utf-8"))).toEqual([openAIRecord]);
+  });
+
+  it("matches on provider, so an OpenAI account with the same id is not touched", () => {
+    const sameId = { ...openAIRecord, id: sampleRecord.id };
+    writeAccountsAtomic([sameId]);
+
+    expect(patchAccountRecord("anthropic_subscription", sampleRecord.id, { accessToken: "x" })).toBe(false);
+    expect(patchAccountRecord("openai_subscription", sampleRecord.id, { accessToken: "y" })).toBe(true);
+    expect(JSON.parse(fs.readFileSync(accountsPath(), "utf-8"))[0].accessToken).toBe("y");
   });
 });
 
@@ -313,48 +328,6 @@ describe("removeAccountRecordById", () => {
   });
 });
 
-describe("saveOpenAIAccounts", () => {
-  it("replaces OpenAI subscription records while preserving Anthropic accounts", () => {
-    writeAccountsAtomic([
-      sampleRecord,
-      {
-        id: "openai-primary",
-        provider: "openai_subscription",
-        accessToken: "old-access",
-        refreshToken: "old-refresh",
-        expiresAt: 1000,
-        scopes: ["openid"],
-        enabled: true,
-      },
-    ]);
-
-    saveOpenAIAccounts([
-      {
-        id: "openai-primary",
-        provider: "openai_subscription",
-        accessToken: "new-access",
-        refreshToken: "new-refresh",
-        expiresAt: 1999999999000,
-        enabled: false,
-      },
-    ]);
-
-    const parsed = JSON.parse(fs.readFileSync(accountsPath(), "utf-8"));
-    expect(parsed).toEqual([
-      sampleRecord,
-      {
-        id: "openai-primary",
-        provider: "openai_subscription",
-        accessToken: "new-access",
-        refreshToken: "new-refresh",
-        expiresAt: 1999999999000,
-        scopes: ["openid", "profile", "email", "offline_access"],
-        enabled: false,
-      },
-    ]);
-  });
-});
-
 describe("loadAccounts", () => {
   it("returns empty array when file does not exist", () => {
     expect(loadAccounts()).toEqual([]);
@@ -411,7 +384,7 @@ describe("serialize", () => {
     writeAccountsAtomic([sampleRecord]);
     const [account] = loadAccounts();
 
-    writeAnthropicAccountsPreservingOtherProviders(serialize([account]));
+    writeAccountsAtomic(serialize([account]));
 
     const parsed = JSON.parse(fs.readFileSync(accountsPath(), "utf-8"));
     expect(parsed[0].provider).toBe("anthropic_subscription");
@@ -441,6 +414,8 @@ describe("loadOpenAIAccounts", () => {
         refreshToken: "openai-refresh",
         expiresAt: 1999999999000,
         enabled: true,
+        healthy: true,
+        diskRefreshToken: "openai-refresh",
       },
     ]);
   });

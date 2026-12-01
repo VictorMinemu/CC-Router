@@ -1,7 +1,6 @@
 import type { Command } from "commander";
 import chalk from "chalk";
-import { loadAccounts, loadOpenAIAccounts, accountsFileExists, upsertAccountRecord, removeAccountRecordById } from "../config/manager.js";
-import { saveAccounts } from "../proxy/token-refresher.js";
+import { loadAccounts, loadOpenAIAccounts, accountsFileExists, upsertAccountRecord, removeAccountRecordById, serialize } from "../config/manager.js";
 import { formatExpiry, redactToken } from "../utils/token-extractor.js";
 import { PROXY_PORT } from "../config/paths.js";
 import { createOpenAIAccountRecord } from "../providers/openai/account-record.js";
@@ -40,20 +39,29 @@ export function registerAccounts(program: Command): void {
         return;
       }
 
-      console.log(chalk.bold(`\n  Accounts (${stored.length + openAIStored.length} configured)\n`));
-
       if (liveStats) {
+        console.log(chalk.bold(`\n  Accounts (${liveStats.length} loaded by the running proxy)\n`));
         console.log(chalk.green("  ● Proxy is running — showing live stats\n"));
+        const loaded = new Set(liveStats.map(s => s.id));
+        const pending = [...stored.map(a => a.id), ...openAIStored.map(a => a.id)].filter(id => !loaded.has(id));
         for (const s of liveStats) {
           const provider = s.provider === "openai_subscription"
             ? chalk.cyan("openai".padEnd(9))
             : chalk.gray("claude".padEnd(9));
+          const width = 13;
           const status = s.healthy
-            ? chalk.green("✓ healthy")
-            : chalk.red("✗ unhealthy");
+            ? chalk.green("✓ healthy".padEnd(width))
+            : s.needsLogin
+            ? chalk.red("✗ needs login".padEnd(width))
+            : s.enabled === false
+            ? chalk.gray("○ disabled".padEnd(width))
+            : chalk.red("✗ unhealthy".padEnd(width));
           const busy = s.busy ? chalk.yellow(" [busy]") : "";
+          // An expired access token is routine: it is refreshed on the next request.
           const exp = s.expiresInMs > 0
             ? chalk.yellow(formatMs(s.expiresInMs))
+            : s.healthy
+            ? chalk.gray("refresh due")
             : chalk.red("EXPIRED");
           console.log(
             `  ${chalk.bold(s.id.padEnd(24))}` +
@@ -63,8 +71,19 @@ export function registerAccounts(program: Command): void {
             `  errors: ${chalk.red(String(s.errorCount).padStart(3))}` +
             `  expires: ${exp}`
           );
+          if (s.lastError) console.log(chalk.gray(`      └ ${s.lastError}`));
+        }
+        if (pending.length > 0) {
+          console.log(chalk.yellow(`\n  In accounts.json but not loaded yet: ${pending.join(", ")}`));
+          console.log(chalk.gray("  The proxy reloads accounts.json within a few seconds. If this persists, update cc-router and restart it."));
+        }
+        const missing = liveStats.filter(s => !stored.some(a => a.id === s.id) && !openAIStored.some(a => a.id === s.id));
+        if (missing.length > 0) {
+          console.log(chalk.yellow(`\n  Loaded but no longer in accounts.json: ${missing.map(s => s.id).join(", ")}`));
+          console.log(chalk.gray("  The proxy drops them within a few seconds. If this persists, update cc-router and restart it."));
         }
       } else {
+        console.log(chalk.bold(`\n  Accounts (${stored.length + openAIStored.length} configured)\n`));
         console.log(chalk.gray("  (Proxy not running — showing stored configuration)\n"));
         for (const a of stored) {
           const exp = formatExpiry(a.tokens.expiresAt);
@@ -99,25 +118,20 @@ export function registerAccounts(program: Command): void {
     .command("add")
     .description("Add a new Claude Max account interactively")
     .action(async () => {
-      const { setupSingleAccount } = await import("./cmd-setup.js");
+      await addClaudeAccount({});
+    });
 
-      const existing = accountsFileExists() ? loadAccounts() : [];
-      const account = await setupSingleAccount(existing.length + 1);
-
-      if (!account) {
-        console.log(chalk.yellow("\nNo account added.\n"));
-        return;
+  // ── accounts login ───────────────────────────────────────────────────────
+  accounts
+    .command("login")
+    .description("Sign in to a Claude account with a code (works over SSH); --id re-authenticates an existing one")
+    .option("--id <id>", "Account ID to create or re-authenticate")
+    .action(async (opts: { id?: string }) => {
+      if (opts.id !== undefined && !/^[a-zA-Z0-9_-]+$/.test(opts.id)) {
+        console.log(chalk.red("✗ --id may only contain letters, numbers, _ and -"));
+        process.exit(1);
       }
-
-      // Merge: replace by ID if already exists, otherwise append
-      const merged = [
-        ...existing.filter(a => a.id !== account.id),
-        account,
-      ];
-
-      saveAccounts(merged);
-      console.log(chalk.green(`\n✓ Account "${account.id}" added (${merged.length} total).\n`));
-      console.log(chalk.gray("  Restart the proxy to load the new account: cc-router start\n"));
+      await addClaudeAccount({ method: "login", id: opts.id });
     });
 
   // ── accounts add-openai ──────────────────────────────────────────────────
@@ -162,17 +176,22 @@ export function registerAccounts(program: Command): void {
       upsertAccountRecord(record);
 
       console.log(chalk.green(`\n✓ OpenAI account "${record.id}" saved.\n`));
-      console.log(chalk.gray("  Restart the proxy to load the new account: cc-router start\n"));
+      console.log(chalk.gray(`  ${LIVE_RELOAD_NOTICE}\n`));
       console.log(chalk.yellow("  Treat this as experimental until the OAuth login wizard lands.\n"));
     });
 
   // ── accounts login-openai ────────────────────────────────────────────────
   accounts
     .command("login-openai")
-    .description("Sign in to an OpenAI ChatGPT/Codex subscription account with device code")
-    .action(async () => {
+    .description("Sign in to an OpenAI ChatGPT/Codex subscription account with device code; --id re-authenticates an existing one")
+    .option("--id <id>", "Account ID to create or re-authenticate")
+    .action(async (opts: { id?: string }) => {
       const { input } = await import("@inquirer/prompts");
-      const accountId = await input({
+      if (opts.id !== undefined && !/^[a-zA-Z0-9_-]+$/.test(opts.id)) {
+        console.log(chalk.red("✗ --id may only contain letters, numbers, _ and -"));
+        process.exit(1);
+      }
+      const accountId = opts.id ?? await input({
         message: "OpenAI account ID:",
         default: `openai-account-${loadOpenAIAccounts().length + 1}`,
         validate: (v) => /^[a-zA-Z0-9_-]+$/.test(v) || "Only letters, numbers, _ and - allowed",
@@ -195,7 +214,7 @@ export function registerAccounts(program: Command): void {
       upsertAccountRecord(record);
 
       console.log(chalk.green(`\n✓ OpenAI account "${record.id}" saved via device login.\n`));
-      console.log(chalk.gray("  Restart the proxy to load the new account: cc-router start\n"));
+      console.log(chalk.gray(`  ${LIVE_RELOAD_NOTICE}\n`));
     });
 
   // ── accounts remove ───────────────────────────────────────────────────────
@@ -238,6 +257,7 @@ export function registerAccounts(program: Command): void {
       const providerLabel = removed.provider === "openai_subscription" ? "OpenAI account" : "Account";
 
       console.log(chalk.green(`✓ Removed ${providerLabel} "${id}". ${remaining} account(s) remaining.`));
+      console.log(chalk.gray(`  ${LIVE_RELOAD_NOTICE}`));
       if (remaining === 0) {
         console.log(chalk.yellow("  No accounts left. Run: cc-router setup"));
       }
@@ -245,6 +265,28 @@ export function registerAccounts(program: Command): void {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+const LIVE_RELOAD_NOTICE = "A running proxy picks this up within a few seconds — no restart needed.";
+
+async function addClaudeAccount(opts: { method?: import("./cmd-setup.js").ClaudeAccountMethod; id?: string }): Promise<void> {
+  const { setupSingleAccount } = await import("./cmd-setup.js");
+
+  const existing = accountsFileExists() ? loadAccounts() : [];
+  const account = await setupSingleAccount(existing.length + 1, opts);
+
+  if (!account) {
+    console.log(chalk.yellow("\nNo account added.\n"));
+    process.exitCode = 1;
+    return;
+  }
+
+  // Writes only this record: other accounts and any in-flight refresh by the proxy are untouched.
+  upsertAccountRecord(serialize([account])[0]);
+  const replaced = existing.some(a => a.id === account.id);
+  const total = replaced ? existing.length : existing.length + 1;
+  console.log(chalk.green(`\n✓ Account "${account.id}" ${replaced ? "re-authenticated" : "added"} (${total} Claude account(s)).\n`));
+  console.log(chalk.gray(`  ${LIVE_RELOAD_NOTICE}\n`));
+}
 
 export function buildStoredAccountsJson(
   anthropicAccounts: Account[],
@@ -274,8 +316,9 @@ export function buildStoredAccountsJson(
 }
 
 async function fetchLiveStats(): Promise<null | Array<{
-  id: string; provider?: string; healthy: boolean; busy: boolean;
+  id: string; provider?: string; enabled?: boolean; healthy: boolean; busy: boolean;
   requestCount: number; errorCount: number; expiresInMs: number;
+  needsLogin?: boolean; lastError?: string;
 }>> {
   try {
     const res = await fetch(`http://localhost:${PROXY_PORT}/cc-router/health`, {
