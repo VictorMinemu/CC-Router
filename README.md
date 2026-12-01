@@ -382,7 +382,8 @@ id picks the provider, and the same key and quota apply to both.
 | --- | --- |
 | `anthropic/<model>` (e.g. `anthropic/claude-sonnet-4-6`) | a connected Claude subscription |
 | `openai/<model>` (e.g. `openai/gpt-5-codex`) | a connected ChatGPT/Codex subscription |
-| `openai/default` | the default OpenAI model set with `cc-router models set` |
+| `claude/sonnet`, `claude/opus`, `claude/haiku`, … | the newest active Claude model of that line |
+| `claude/default`, `openai/default` | the default model set with `cc-router configure models` |
 
 Requests leave the router shaped like Claude Code or Codex traffic, which is
 what the subscription backends accept. When several accounts are connected, the
@@ -412,7 +413,37 @@ for chunk in client.chat.completions.create(
     print(chunk.choices[0].delta.content or "", end="")
 ```
 
-Discover available subscription models with `GET /v1/models`.
+#### Models
+
+`GET /v1/models` lists the models your subscriptions can use right now. The list
+is fetched live from Anthropic and OpenAI with your accounts and cached for 10
+minutes, so new releases appear and retired models disappear on their own. Each
+entry carries OpenRouter's fields: `name`, `created`, `context_length`,
+`architecture.input_modalities` / `output_modalities`, `top_provider`,
+`supported_parameters` and `pricing` (always `0`), plus `reasoning_efforts`.
+`GET /v1/models/<provider>/<model>` returns a single entry.
+
+Every request is checked against that list before it reaches a provider. An
+unknown, misspelled or retired model id gets a `404` with suggestions, and
+nothing is sent upstream:
+
+```json
+{"error": {"code": 404, "type": "invalid_request_error",
+  "message": "The model \"anthropic/claude-sonet-5-5\" is not available on the connected subscriptions. Did you mean \"anthropic/claude-sonnet-5-5\"? …",
+  "metadata": {"reason": "model_not_found", "suggestions": ["anthropic/claude-sonnet-5-5"]}}}
+```
+
+- Bare ids are accepted and routed to the provider that has them:
+  `claude-sonnet-5-5` runs on Claude and `gpt-6.2-sol` on ChatGPT. Responses
+  report the canonical prefixed id.
+- `claude/default` and `openai/default` return `404`
+  (`default_model_not_configured`) until a default is configured.
+- Image models are not published by OpenAI, so they come from configuration:
+  `modelRouting.imageModels` in `~/.cc-router/config.json` (default
+  `["gpt-image-2.5-flare"]`).
+- If a provider's catalog cannot be fetched at all, its model ids are passed
+  through unchecked and the provider decides. After one successful fetch, the
+  last known list is kept while the provider is unreachable.
 
 #### Compatibility
 
@@ -584,7 +615,7 @@ Model discovery is dynamic. `GET /v1/models` returns an OpenAI-compatible model 
 curl http://localhost:3456/v1/models
 ```
 
-Results are provider-prefixed, for example `anthropic/claude-sonnet-4-6` and `openai/gpt-5-codex`. Configured aliases such as `openai/codex` are added when their upstream model is available. If one provider is temporarily unavailable, CC-Router still returns the models discovered from the other providers.
+Results are provider-prefixed, for example `anthropic/claude-sonnet-4-6` and `openai/gpt-5-codex`. Configured aliases such as `openai/codex` are added when their upstream model is available. If one provider is temporarily unavailable, CC-Router still returns the models discovered from the other providers. The same list validates requests on `/v1/chat/completions`, `/v1/images/generations`, `/v1/responses` and `openai/*` requests on `/v1/messages` (see [Models](#models)).
 
 Then run Codex with the proxy secret in `CC_ROUTER_TOKEN` when your router is password-protected:
 
