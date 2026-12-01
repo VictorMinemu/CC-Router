@@ -11,6 +11,7 @@ import type { AnthropicMessagesRequest } from "../protocol/anthropic-types.js";
 import type { OpenAIFunctionCall, OpenAIResponseCompleted, OpenAIResponseOutputItem } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
+import type { ModelCatalog } from "../providers/model-catalog.js";
 import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.js";
 
 declare module "express-serve-static-core" {
@@ -26,6 +27,8 @@ export interface MessagesCrossProviderRouteOptions {
   prepareOpenAIAccount?: (account: OpenAISubscriptionAccount) => Promise<boolean>;
   forwardOpenAI?: ForwardOpenAI;
   modelRouting?: ModelRoutingConfig;
+  /** When set, unknown openai/* model ids are rejected before reaching Codex. */
+  catalog?: ModelCatalog;
   onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
 }
 
@@ -330,6 +333,18 @@ export function mountMessagesCrossProviderRoute(
         next();
         return;
       }
+      let request = req.body;
+      if (opts.catalog) {
+        const resolved = await opts.catalog.resolve(req.body.model);
+        if (!resolved.ok || resolved.provider !== "openai_subscription") {
+          res.status(resolved.ok ? 404 : resolved.status).json({
+            type: "error",
+            error: { type: "not_found_error", message: resolved.ok ? `The model "${req.body.model}" is not an OpenAI model` : resolved.message },
+          });
+          return;
+        }
+        request = { ...req.body, model: resolved.publicId };
+      }
 
       const account = opts.getOpenAIAccount();
       if (!account) {
@@ -355,14 +370,14 @@ export function mountMessagesCrossProviderRoute(
         return;
       }
 
-      const body = anthropicToOpenAIResponses(req.body, opts.modelRouting);
+      const body = anthropicToOpenAIResponses(request, opts.modelRouting);
       const upstream = await forwardOpenAI({
         account,
         body,
         stream: body.stream === true,
       });
       const usage = readOpenAIUsage(upstream.clone());
-      await sendOpenAIAsAnthropic(upstream, res, req.body.stream === true);
+      await sendOpenAIAsAnthropic(upstream, res, request.stream === true);
       opts.onUsage?.(req, { accountId: account.id, model: body.model, statusCode: upstream.status, usage: await usage });
     },
   );

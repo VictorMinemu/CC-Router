@@ -5,6 +5,7 @@ import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.
 import type { OpenAIResponsesRequest } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
+import type { ModelCatalog } from "../providers/model-catalog.js";
 import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.js";
 
 type ForwardOpenAI = typeof forwardOpenAICodexResponse;
@@ -14,6 +15,8 @@ export interface ResponsesRoutesOptions {
   prepareOpenAIAccount?: (account: OpenAISubscriptionAccount) => Promise<boolean>;
   forwardOpenAI?: ForwardOpenAI;
   modelRouting?: ModelRoutingConfig;
+  /** When set, unknown model ids are rejected before reaching Codex. */
+  catalog?: ModelCatalog;
   onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
 }
 
@@ -69,6 +72,15 @@ export function mountResponsesRoutes(app: Express, opts: ResponsesRoutesOptions)
     }
 
     const route = selectRoute(req.body.model, opts.modelRouting);
+    if (opts.catalog) {
+      const resolved = await opts.catalog.resolve(req.body.model);
+      if (!resolved.ok) {
+        res.status(resolved.status).json({ error: { type: "invalid_request_error", code: resolved.code, message: resolved.message } });
+        return;
+      }
+      route.provider = resolved.provider;
+      route.upstreamModel = resolved.upstreamModel;
+    }
     if (route.provider !== "openai_subscription") {
       res.status(501).json({
         error: {

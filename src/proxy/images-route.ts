@@ -1,6 +1,7 @@
 import express, { type Express, type Request, type Response } from "express";
 import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
+import type { ModelCatalog } from "../providers/model-catalog.js";
 import { DEFAULT_IMAGE_DRIVER_MODEL, DEFAULT_IMAGE_MODEL } from "../protocol/image-defaults.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { OpenAIUsage } from "./openai-usage.js";
@@ -26,6 +27,8 @@ export interface ImagesRouteOptions {
   prepareOpenAIAccount?: (account: OpenAISubscriptionAccount) => Promise<boolean>;
   forwardOpenAI?: Forward;
   modelRouting?: ModelRoutingConfig;
+  /** When set, the image model must be one the catalog knows. */
+  catalog?: ModelCatalog;
   onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
 }
 
@@ -33,14 +36,21 @@ export function mountImagesRoute(app: Express, opts: ImagesRouteOptions): void {
   const forward = opts.forwardOpenAI ?? (args => forwardOpenAICodexResponse(args));
   app.post("/v1/images/generations", express.json({ limit: "10mb" }), async (req, res) => {
     try {
-      const request = req.body as ImageGenerationRequest;
+      let request = req.body as ImageGenerationRequest;
       const validation = validate(request);
       if (validation) return error(res, 400, validation, "invalid_request_error", "invalid_request");
+      if (opts.catalog) {
+        const resolved = opts.catalog.resolveImage(request.model);
+        if (!resolved.ok) return error(res, resolved.status, resolved.message, "invalid_request_error", resolved.code);
+        request = { ...request, model: resolved.upstreamModel };
+      }
       const account = opts.getOpenAIAccount();
       if (!account) return error(res, 501, "Image generation requires a connected OpenAI subscription account", "unsupported_capability", "image_generation_unavailable");
       if (opts.prepareOpenAIAccount && !await opts.prepareOpenAIAccount(account)) return error(res, 401, "OpenAI subscription token refresh failed", "authentication_error", "authentication_error");
 
-      const responseModel = opts.modelRouting?.openAIDefaultModel ?? DEFAULT_IMAGE_DRIVER_MODEL;
+      const responseModel = opts.catalog
+        ? await opts.catalog.imageDriverModel()
+        : opts.modelRouting?.openAIDefaultModel ?? DEFAULT_IMAGE_DRIVER_MODEL;
       const body = toResponsesRequest(request, responseModel);
       const upstream = await forward({ account, body, stream: true });
       if (!upstream.ok) return error(res, upstream.status, await upstreamMessage(upstream), "upstream_error", "image_generation_failed");
@@ -64,6 +74,7 @@ export function mountImagesRoute(app: Express, opts: ImagesRouteOptions): void {
 
 function validate(request: ImageGenerationRequest): string | null {
   if (!request || typeof request.prompt !== "string" || !request.prompt.trim()) return "prompt is required";
+  if (request.model !== undefined && (typeof request.model !== "string" || !request.model.trim())) return "model must be a non-empty string";
   if (request.n !== undefined && request.n !== 1) return "Only n=1 is supported by the subscription image backend";
   if (request.partial_images !== undefined && (!Number.isInteger(request.partial_images) || request.partial_images < 0 || request.partial_images > 3)) return "partial_images must be an integer from 0 to 3";
   return null;

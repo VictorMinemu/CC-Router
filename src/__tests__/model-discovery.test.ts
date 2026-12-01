@@ -76,8 +76,8 @@ describe("fetchAnthropicModels", () => {
 
     const models = await fetchAnthropicModels(makeAnthropicAccount(), fetchMock);
 
-    expect(models).toEqual(["claude-sonnet-4-6"]);
-    expect(fetchMock).toHaveBeenCalledWith("https://api.anthropic.com/v1/models", {
+    expect(models).toEqual([{ id: "claude-sonnet-4-6" }]);
+    expect(fetchMock).toHaveBeenCalledWith("https://api.anthropic.com/v1/models?limit=1000", {
       method: "GET",
       headers: expect.objectContaining({
         authorization: "Bearer ant-access",
@@ -97,7 +97,7 @@ describe("fetchOpenAICodexModels", () => {
 
     const models = await fetchOpenAICodexModels(makeOpenAIAccount(), fetchMock);
 
-    expect(models).toEqual(["gpt-5-codex"]);
+    expect(models).toEqual([{ id: "gpt-5-codex" }]);
     expect(fetchMock).toHaveBeenCalledWith("https://chatgpt.com/backend-api/codex/models?client_version=1.0.0", {
       method: "GET",
       headers: expect.objectContaining({

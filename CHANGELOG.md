@@ -28,6 +28,19 @@
   - Usage details (`cached_tokens`, `cache_write_tokens`, `reasoning_tokens`,
     `cost`), `provider`, `native_finish_reason`, numeric error codes and
     OpenRouter mid-stream error chunks.
+- Live model catalog. `GET /v1/models` now carries OpenRouter's model fields
+  (`name`, `created`, `context_length`, `architecture`, `top_provider`,
+  `supported_parameters`, `pricing`) and `reasoning_efforts`, read from the
+  providers' own catalogs. `GET /v1/models/<provider>/<model>` returns one
+  model. The image generation model is listed too.
+- Model ids are validated against that catalog on `/v1/chat/completions`,
+  `/v1/images/generations`, `/v1/responses` and `openai/*` requests on
+  `/v1/messages`. Unknown ids get a `404` with `metadata.reason:
+  "model_not_found"` and suggestions, and are never sent upstream.
+- Bare OpenAI ids (`gpt-6.2-sol`) route to ChatGPT, and `claude/sonnet`,
+  `claude/opus`, `claude/haiku`, … resolve to the newest active model of that
+  line.
+- `modelRouting.imageModels` config lists the accepted image models.
 - Individual API keys with token quotas over 5-hour, 7-day and 30-day windows,
   managed with `cc-router keys`.
 - Usage history persisted to `~/.cc-router/router.db`: raw events for 35 days
@@ -37,6 +50,15 @@
 
 ### Changed
 
+- `/v1/chat/completions` responses report the canonical model id
+  (`anthropic/claude-sonnet-5-5`) instead of echoing the requested alias.
+- `claude/default` and `openai/default` without a configured default return
+  `404 default_model_not_configured` instead of failing upstream.
+- The Codex CLI model entries in `/v1/models` report the real input modalities,
+  reasoning levels and context window.
+- The image tool's driver model is chosen from the live OpenAI catalog when the
+  default one is not available.
+
 - Error bodies on OpenAI-compatible paths use a numeric `code` equal to the
   HTTP status (OpenRouter style); the former string code is in
   `metadata.reason`.
@@ -44,6 +66,10 @@
 - `prompt_tokens` for Claude now includes cache reads and writes.
 
 ### Fixed
+
+- `claude/sonnet` and requests without a model pointed at retired models
+  (`claude-sonnet-4-5`); `claude/default` never resolved.
+- Anthropic model discovery would have returned only the first 20 models (the API default page size).
 
 - Non-streamed ChatGPT answers could come back empty when the Codex backend
   sent its output only as `output_item.done` events.
