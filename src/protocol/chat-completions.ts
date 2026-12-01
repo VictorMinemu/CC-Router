@@ -15,6 +15,7 @@ function responsesContent(message:ChatMessage):any[]{
 }
 export function validateChatCompletionRequest(req:ChatCompletionRequest):string|null{
  if(!req||typeof req.model!=="string"||!Array.isArray(req.messages))return"model and messages are required";
+ if(req.n!==undefined&&req.n!==1)return"Only n=1 is supported";
  for(const message of req.messages){
   if(!Array.isArray(message.content))continue;
   for(const part of message.content){

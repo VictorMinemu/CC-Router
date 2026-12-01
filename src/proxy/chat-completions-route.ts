@@ -3,7 +3,7 @@ import express, { type Express, type Request, type Response } from "express";
 import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import { selectRoute } from "../providers/route-selector.js";
-import { anthropicToChat, chatToAnthropic, chatToResponses, responsesToChat } from "../protocol/chat-completions.js";
+import { anthropicToChat, chatToAnthropic, chatToResponses, responsesToChat, validateChatCompletionRequest } from "../protocol/chat-completions.js";
 import type { ChatCompletionRequest } from "../protocol/chat-completions-types.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { OpenAIUsage } from "./openai-usage.js";
@@ -31,7 +31,7 @@ export function mountChatCompletionsRoute(app: Express, opts: ChatCompletionsOpt
   app.post("/v1/chat/completions", express.json({ limit: "50mb" }), async (req, res) => {
     try {
       const request = req.body as ChatCompletionRequest;
-      const validation = validateRequest(request);
+      const validation = validateChatCompletionRequest(request);
       if (validation) return openAIError(res, 400, validation, "invalid_request_error", "invalid_request");
       const route = selectRoute(request.model, opts.modelRouting);
       const sessionId = sessionIdFor(req._ccKeyId);
@@ -58,12 +58,6 @@ export function mountChatCompletionsRoute(app: Express, opts: ChatCompletionsOpt
       else endStreamWithError(res, (error as Error).message);
     }
   });
-}
-
-function validateRequest(body: ChatCompletionRequest): string | null {
-  if (!body || typeof body.model !== "string" || !Array.isArray(body.messages)) return "model and messages are required";
-  if (body.n !== undefined && body.n !== 1) return "Only n=1 is supported";
-  return null;
 }
 
 async function finish(upstream: globalThis.Response, req: Request, res: Response, request: ChatCompletionRequest, accountId: string, upstreamModel: string, provider: Provider, opts: ChatCompletionsOptions): Promise<void> {
