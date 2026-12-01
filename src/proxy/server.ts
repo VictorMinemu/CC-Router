@@ -1,5 +1,6 @@
 import express from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
+import { existsSync } from "fs";
 import { ServerResponse } from "http";
 import type { IncomingMessage } from "http";
 import type { Socket } from "net";
@@ -26,6 +27,9 @@ import { mountMessagesCrossProviderRoute } from "./messages-cross-route.js";
 import { mountModelsRoute } from "./models-server.js";
 import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
+import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
+import { probeKeyCount } from "../storage/db.js";
+import type { OpenAIUsage } from "./openai-usage.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
 
@@ -304,6 +308,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   // The /cc-router/health endpoint is always exempt so monitoring and PM2
   // healthchecks keep working.
   const { proxySecret } = initialConfig;
+  // If the keys database already existed, keys may be issued: a store that
+  // fails to open must not silently turn the proxy into an open relay.
+  const keysStoreExisted = existsSync(DB_PATH);
   const keys = createKeysSubsystem({
     dbPath: DB_PATH,
     legacySecret: proxySecret,
@@ -312,7 +319,21 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   if (keys.degraded) {
     console.warn(chalk.yellow(`⚠ ${keys.degradedReason} — running without key quotas`));
   }
-  app.use(createKeyAuthMiddleware({ registry: keys.registry, legacySecret: proxySecret }));
+  // Fail closed only when keys exist (or the store is unreadable, so we cannot
+  // tell). A store with zero keys keeps the historical open behaviour.
+  const storedKeys = keys.degraded && keysStoreExisted ? probeKeyCount(DB_PATH) : 0;
+  const failClosed = keys.degraded && keysStoreExisted && (storedKeys === null || storedKeys > 0);
+  if (failClosed) {
+    console.warn(chalk.red(
+      `⚠ API key store ${DB_PATH} could not be opened${storedKeys === null ? " or read" : ` and holds ${storedKeys} key(s)`} — `
+      + "refusing every request without the admin secret (503). Fix or move the file aside and restart.",
+    ));
+  }
+  app.use(createKeyAuthMiddleware({
+    registry: keys.registry,
+    legacySecret: proxySecret,
+    failClosed,
+  }));
 
   // ─── Health endpoint (cc-router internal, NOT proxied) ────────────────────
   app.get("/cc-router/health", (_req, res) => {
@@ -327,7 +348,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       operational: createOperationalStatus({
         mode,
         target,
-        authRequired: Boolean(proxySecret),
+        authRequired: Boolean(proxySecret) || Boolean(keys.registry?.hasKeys()) || failClosed,
         accounts: accountViews,
         modelRouting,
       }),
@@ -577,13 +598,51 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
   });
 
-  const recordOpenAIUsage = (
+  /**
+   * Shared account-health reaction to an Anthropic status, used by the proxied
+   * /v1/messages path and by /v1/chat/completions. Returns a log description
+   * when the status is a problem, or null.
+   */
+  const noteAnthropicAccountStatus = (account: Account, status: number, retryAfterSeconds?: number): string | null => {
+    if (status === 401) {
+      // Token invalid or expired mid-request: refresh in the background so the next request succeeds.
+      stats.totalErrors++;
+      account.errorCount++;
+      logError(account.id, 401, "Token invalid — scheduling background refresh");
+      refreshAccountToken(account).then(ok => {
+        if (ok) saveAccounts(pool.getAll());
+      }).catch(console.error);
+      return "token invalid";
+    }
+    if (status === 429) {
+      const cooldown = retryAfterSeconds && retryAfterSeconds > 0 ? retryAfterSeconds : 60;
+      stats.totalErrors++;
+      account.errorCount++;
+      logError(account.id, 429, `Rate limited — cooldown ${cooldown}s`);
+      account.busy = true;
+      setTimeout(() => { account.busy = false; }, cooldown * 1_000);
+      return `rate limited — cooldown ${cooldown}s`;
+    }
+    if (status === 529) {
+      stats.totalErrors++;
+      account.errorCount++;
+      logError(account.id, 529, "Service overloaded — cooldown 30s");
+      account.busy = true;
+      setTimeout(() => { account.busy = false; }, 30_000);
+      return "service overloaded — cooldown 30s";
+    }
+    return null;
+  };
+
+  const recordGatewayUsage = (
     req: Request,
-    details: { accountId: string; model: string; statusCode: number; usage: { inputTokens: number; outputTokens: number } },
+    details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage },
   ): void => {
     const ts = Date.now();
     const keyId = req._ccKeyId ?? null;
-    const tokens = details.usage.inputTokens + details.usage.outputTokens;
+    // Same billable definition as the proxied path: input + output + cache.
+    const u = details.usage;
+    const tokens = u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheCreationTokens ?? 0);
     if (keyId && keys.registry) keys.registry.recordUsage(keyId, ts, tokens);
     keys.writer?.enqueue({
       ts,
@@ -592,13 +651,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       model: details.model,
       inputTokens: details.usage.inputTokens,
       outputTokens: details.usage.outputTokens,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
+      cacheReadTokens: details.usage.cacheReadTokens ?? 0,
+      cacheCreationTokens: details.usage.cacheCreationTokens ?? 0,
       statusCode: details.statusCode,
       durationMs: req._startTime ? ts - req._startTime : 0,
       path: req.path,
       source: req.headers["x-claude-code-session-id"] ? "cli" : "api",
-      error: details.statusCode >= 400 ? `OpenAI upstream returned ${details.statusCode}` : null,
+      error: details.statusCode >= 400 ? `Upstream provider returned ${details.statusCode}` : null,
     });
   };
 
@@ -615,28 +674,33 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     },
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
+    onAnthropicStatus: (account, status, details) => {
+      noteAnthropicAccountStatus(account, status, details.retryAfterSeconds);
+      const rl = extractRateLimits(details.headers);
+      if (rl) account.rateLimits = rl;
+    },
   });
 
   mountResponsesRoutes(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
   });
 
   mountImagesRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
   });
 
   mountMessagesCrossProviderRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
   });
 
   // ─── Proxy middleware ──────────────────────────────────────────────────────
@@ -664,6 +728,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         // Remove x-api-key if present — OAuth authentication uses Authorization Bearer,
         // not x-api-key. Having both set can cause conflicts at Anthropic's side.
         proxyReq.removeHeader("x-api-key");
+
+        // Ask for an uncompressed body so usage can be read cheaply. Compressed
+        // bodies are still decoded for accounting if an upstream ignores this.
+        proxyReq.removeHeader("accept-encoding");
 
         // CRITICAL: api.anthropic.com requires the "oauth-2025-04-20" beta flag to
         // accept OAuth tokens (sk-ant-oat01-*). Without it the request is rejected
@@ -707,40 +775,11 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         pendingLog.statusCode = status;
         if (durationMs !== undefined) pendingLog.durationMs = durationMs;
 
-        if (status === 401) {
-          // Token invalid or expired mid-request.
-          // Forward the 401 to the client (Claude Code will retry on 401).
-          // Schedule a background refresh so the next request succeeds.
-          stats.totalErrors++;
-          account.errorCount++;
+        const retryAfter = Number(proxyRes.headers["retry-after"]);
+        const problem = noteAnthropicAccountStatus(account, status, Number.isFinite(retryAfter) ? retryAfter : undefined);
+        if (problem) {
           pendingLog.type = "error";
-          pendingLog.details = "token invalid";
-          logError(account.id, 401, "Token invalid — scheduling background refresh");
-
-          refreshAccountToken(account).then(ok => {
-            if (ok) saveAccounts(pool.getAll());
-          }).catch(console.error);
-        } else if (status === 429) {
-          // Rate limited — put account on cooldown for Retry-After seconds.
-          stats.totalErrors++;
-          account.errorCount++;
-          const retryAfter = Number(proxyRes.headers["retry-after"] ?? 60);
-          pendingLog.type = "error";
-          pendingLog.details = `rate limited — cooldown ${retryAfter}s`;
-          logError(account.id, 429, `Rate limited — cooldown ${retryAfter}s`);
-
-          account.busy = true;
-          setTimeout(() => { account.busy = false; }, retryAfter * 1_000);
-        } else if (status === 529) {
-          // Anthropic service overloaded — short cooldown on this account.
-          stats.totalErrors++;
-          account.errorCount++;
-          pendingLog.type = "error";
-          pendingLog.details = "service overloaded — cooldown 30s";
-          logError(account.id, 529, "Service overloaded — cooldown 30s");
-
-          account.busy = true;
-          setTimeout(() => { account.busy = false; }, 30_000);
+          pendingLog.details = problem;
         }
 
         // ── Capture rate limit utilization from response headers ────────────
@@ -750,91 +789,36 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         const entry = pendingLog as LogEntry;
         stats.addLog(entry);
 
-        // ── Capture token usage from Anthropic response body ─────────────────
-        // SSE streams carry usage across two events:
-        //   message_start  → input_tokens, cache_read/creation_input_tokens
-        //   message_delta   → output_tokens
-        // Non-streaming JSON carries all fields in a single usage object.
-        // We use incremental line parsing (not buffering) so we can capture
-        // both events without holding the full stream in memory.
-        const contentType = String(proxyRes.headers["content-type"] ?? "");
-        const encoding = String(proxyRes.headers["content-encoding"] ?? "");
-        const isCompressed = /gzip|br|deflate/.test(encoding);
-
-        if (!isCompressed && (contentType.includes("text/event-stream") || contentType.includes("application/json"))) {
-          const isSSE = contentType.includes("text/event-stream");
-
-          if (isSSE) {
-            let lineBuf = "";
-            let gotInput = false;
-            let gotOutput = false;
-
-            proxyRes.on("data", (chunk: Buffer) => {
-              if (gotInput && gotOutput) return;
-              lineBuf += chunk.toString("utf8");
-              const lines = lineBuf.split("\n");
-              lineBuf = lines.pop() ?? ""; // keep incomplete last line
-
-              for (const line of lines) {
-                if (!line.startsWith("data: ")) continue;
-                try {
-                  const evt = JSON.parse(line.slice(6)) as {
-                    type?: string;
-                    message?: { usage?: Record<string, number> };
-                    usage?: Record<string, number>;
-                  };
-                  if (!gotInput && evt.type === "message_start" && evt.message?.usage) {
-                    applyInputUsage(entry, evt.message.usage);
-                    gotInput = true;
-                  }
-                  if (!gotOutput && evt.type === "message_delta" && evt.usage) {
-                    applyOutputUsage(entry, evt.usage);
-                    gotOutput = true;
-                  }
-                } catch { /* partial JSON across chunk boundary — next chunk will complete it */ }
-              }
+        // ── Capture token usage for stats and per-key quota ──────────────────
+        // Decodes compressed bodies on a side branch and reports even when the
+        // client disconnects early, so usage cannot be hidden from the quota.
+        captureAnthropicUsage(proxyRes as IncomingMessage & { headers: Record<string, unknown> }, {
+          onInput: (usage) => applyInputUsage(entry, usage),
+          onOutput: (usage) => applyOutputUsage(entry, usage),
+          onFinish: () => {
+            const keyId = (req as Request)._ccKeyId ?? null;
+            const inputTokens = entry.inputTokens ?? 0;
+            const outputTokens = entry.outputTokens ?? 0;
+            const cacheReadTokens = entry.cacheReadTokens ?? 0;
+            const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
+            const tokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
+            if (keyId && keys.registry) keys.registry.recordUsage(keyId, entry.ts, tokens);
+            keys.writer?.enqueue({
+              ts: entry.ts,
+              keyId,
+              accountId: entry.accountId,
+              model: entry.model,
+              inputTokens,
+              outputTokens,
+              cacheReadTokens,
+              cacheCreationTokens,
+              statusCode: entry.statusCode ?? 0,
+              durationMs: entry.durationMs ?? 0,
+              path: entry.path ?? "",
+              source: entry.source ?? "",
+              error: entry.type === "error" ? (entry.details ?? null) : null,
             });
-          } else {
-            // Non-streaming JSON: buffer full body then parse once
-            let buf = "";
-            proxyRes.on("data", (chunk: Buffer) => { buf += chunk.toString("utf8"); });
-            proxyRes.on("end", () => {
-              try {
-                const body = JSON.parse(buf) as { usage?: Record<string, number> };
-                if (body.usage) {
-                  applyInputUsage(entry, body.usage);
-                  applyOutputUsage(entry, body.usage);
-                }
-              } catch { /* ignore */ }
-            });
-          }
-        }
-
-        // Registered after the JSON parser's end listener so usage counters are
-        // complete before accounting. SSE counters are populated on data events.
-        proxyRes.on("end", () => {
-          const keyId = (req as Request)._ccKeyId ?? null;
-          const inputTokens = entry.inputTokens ?? 0;
-          const outputTokens = entry.outputTokens ?? 0;
-          const cacheReadTokens = entry.cacheReadTokens ?? 0;
-          const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
-          const tokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
-          if (keyId && keys.registry) keys.registry.recordUsage(keyId, entry.ts, tokens);
-          keys.writer?.enqueue({
-            ts: entry.ts,
-            keyId,
-            accountId: entry.accountId,
-            model: entry.model,
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheCreationTokens,
-            statusCode: entry.statusCode ?? 0,
-            durationMs: entry.durationMs ?? 0,
-            path: entry.path ?? "",
-            source: entry.source ?? "",
-            error: entry.type === "error" ? (entry.details ?? null) : null,
-          });
+          },
         });
       },
 

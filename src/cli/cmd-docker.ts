@@ -13,6 +13,11 @@ const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const COMPOSE_FILE = join(dirname(__filename), "..", "..", "docker-compose.yml");
 
+/** `docker compose exec` arguments that run `cc-router keys …` against the container's database. */
+export function dockerKeysArgs(composeFile: string, keysArgs: string[]): string[] {
+  return ["compose", "-f", composeFile, "exec", "cc-router", "node", "dist/cli/index.js", "keys", ...keysArgs];
+}
+
 export function registerDocker(program: Command): void {
   const docker = program
     .command("docker")
@@ -71,6 +76,15 @@ export function registerDocker(program: Command): void {
     .description("Show running container status")
     .action(async () => {
       await spawnInherited("docker", ["compose", "-f", COMPOSE_FILE, "ps"]);
+    });
+
+  docker
+    .command("keys")
+    .description("Manage API keys stored in the container (e.g. docker keys list)")
+    .argument("[args...]", "Arguments for `cc-router keys`", ["list"])
+    .allowUnknownOption()
+    .action(async (args: string[]) => {
+      await spawnInherited("docker", dockerKeysArgs(COMPOSE_FILE, args));
     });
 
   docker
