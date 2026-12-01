@@ -21,7 +21,8 @@ client.images.generate(model="gpt-image-2.5-flare", prompt="A lighthouse at dawn
 
 - **OpenAI-compatible API, OpenRouter-style** — `/v1/chat/completions`, `/v1/models` and `/v1/images/generations` on top of your subscriptions; works with the official OpenAI SDKs and any tool that accepts a custom `base_url` ([details](#openai-compatible-gateway))
 - **One API, two providers** — the `model` prefix picks the provider: `anthropic/*` runs on a Claude subscription, `openai/*` on a ChatGPT/Codex subscription
-- **Full Chat Completions surface** — streaming with usage, function tools, image input (URLs and base64), JSON mode and JSON schema
+- **Full Chat Completions surface** — streaming with usage, function tools, image and PDF input, JSON mode and JSON schema, stop sequences, and reasoning control with returned reasoning
+- **Drop-in for OpenRouter clients** — OpenRouter model ids, `reasoning`, `modalities`, usage details and error format ([details](#drop-in-replacement-for-openrouter))
 - **Image generation** — OpenAI Images API, including streamed partial images, served by your ChatGPT subscription
 - **Per-service API keys with token quotas** — issue a `ccr_` key per service with 5-hour, 7-day and 30-day limits; revoke or change limits live
 - **Round-robin token rotation** — distribute requests across 2-20 Claude Max accounts automatically
@@ -424,27 +425,67 @@ Discover available subscription models with `GET /v1/models`.
 | `tool_choice: "required"` or a named function | emulated ¹ | ✓ |
 | `response_format` `json_object` / `json_schema` | emulated ¹ | ✓ |
 | Image input (`image_url`: http(s) or base64) | ✓ | ✓ |
+| PDF and text files (`file` part: base64 data URL or public URL) | ✓ | ✓ |
 | `max_tokens` / `max_completion_tokens` | ✓ | ✓ |
-| `temperature`, `top_p` | ✓ | ignored ² |
+| `stop` | ✓ (whitespace-only sequences emulated ¹) | emulated ¹ |
+| `reasoning` (`effort`, `max_tokens`, `exclude`, `enabled`), `reasoning_effort` | ✓ ³ | ✓ ³ |
+| `cache_control` on text parts (prompt caching) | ✓ | ignored |
+| `temperature`, `top_p` | ✓ (ignored while reasoning ²) | ignored ² |
+| Image generation in chat (`modalities: ["image", "text"]`) | — | ✓ |
 | Image generation (`/v1/images/generations`) | — | ✓ |
+| Audio or video input | — ⁴ | — ⁴ |
 | `n` > 1 | — | — |
 
 ¹ Claude subscriptions reject forced tool choice and native structured output,
 so the router asks the model for it in the system prompt instead. It works
-reliably in practice but is not a hard guarantee; the response carries
+reliably in practice but is not a hard guarantee. Stop sequences the provider
+cannot apply (all of them on Codex, whitespace-only ones such as `"\n"` on
+Claude) are applied by the router to the generated text. The response carries
 `x-cc-router-emulated-params` naming what was emulated.  
-² The Codex backend rejects sampling parameters, so they are dropped and listed
-in the `x-cc-router-ignored-params` response header.
+² The Codex backend rejects sampling parameters, and Claude requires the
+defaults while it reasons, so they are dropped and listed in the
+`x-cc-router-ignored-params` response header.  
+³ Reasoning is returned as `message.reasoning` / `delta.reasoning` plus
+`reasoning_details`. Send `reasoning_details` back with the assistant message in
+tool loops so the model keeps its reasoning. Codex has no `minimal` effort, so
+`minimal` runs as `low`.  
+⁴ Neither subscription backend accepts audio or video; such parts get a 400.
 
-Prompt-cache tokens are reported in `usage` and count toward the key's quota.
+#### Drop-in replacement for OpenRouter
+
+Point an OpenRouter client at the router by changing only the base URL and the
+key. OpenRouter model ids work as they are, including dotted Claude versions
+(`anthropic/claude-sonnet-4.6` runs `claude-sonnet-4-6`). Responses follow
+OpenRouter's shape:
+
+- `usage` includes `prompt_tokens_details.cached_tokens`,
+  `cache_write_tokens`, `completion_tokens_details.reasoning_tokens` and
+  `cost` (always `0`: subscription traffic has no per-request price).
+  `prompt_tokens` includes cached tokens. `usage: {"include": true}` adds the
+  usage chunk to streams, like `stream_options.include_usage`.
+- Each response and chunk names its `provider` (`Anthropic` or `OpenAI`), and
+  choices carry the provider's `native_finish_reason`.
+- Errors use a numeric `code` equal to the HTTP status, with
+  `metadata.provider_name` for provider errors. A stream that fails midway ends
+  with a chunk whose `finish_reason` is `"error"`.
+- Images generated in chat arrive in `message.images` (or `delta.images`) as
+  base64 PNG data URLs.
+
+Not available: OpenRouter's own routing features (`openrouter/auto`, model
+suffixes such as `:online`, fallback `models` lists and `provider`
+preferences, which are accepted and ignored), and the `/embeddings`,
+`/completions`, `/key` and `/credits` endpoints.
+
 A response cut off by the token limit ends with `finish_reason: "length"`.
 
-Multimodal user messages accept OpenAI `text` and `image_url` content parts.
+Multimodal user messages accept OpenAI `text`, `image_url` and `file` content parts.
 Remote `http(s)` images and base64 data URLs (`jpeg`, `png`, `gif`, `webp`)
 are translated for both Claude Messages and OpenAI Responses.
 
-Image output is available through the OpenAI Images-compatible endpoint when
-an OpenAI subscription account is connected:
+Image output is available in chat completions with
+`modalities: ["image", "text"]` on any `openai/*` model, or with an image model
+id such as `openai/gpt-image-2.5-flare`, and through the OpenAI
+Images-compatible endpoint when an OpenAI subscription account is connected:
 
 ```python
 image = client.images.generate(
