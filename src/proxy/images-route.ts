@@ -1,6 +1,7 @@
 import express, { type Express, type Request, type Response } from "express";
 import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
+import { DEFAULT_IMAGE_DRIVER_MODEL, DEFAULT_IMAGE_MODEL } from "../protocol/image-defaults.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import { parseSseJsonEvents } from "./sse-events.js";
@@ -39,7 +40,7 @@ export function mountImagesRoute(app: Express, opts: ImagesRouteOptions): void {
       if (!account) return error(res, 501, "Image generation requires a connected OpenAI subscription account", "unsupported_capability", "image_generation_unavailable");
       if (opts.prepareOpenAIAccount && !await opts.prepareOpenAIAccount(account)) return error(res, 401, "OpenAI subscription token refresh failed", "authentication_error", "authentication_error");
 
-      const responseModel = opts.modelRouting?.openAIDefaultModel ?? "gpt-6.2-sol";
+      const responseModel = opts.modelRouting?.openAIDefaultModel ?? DEFAULT_IMAGE_DRIVER_MODEL;
       const body = toResponsesRequest(request, responseModel);
       const upstream = await forward({ account, body, stream: true });
       if (!upstream.ok) return error(res, upstream.status, await upstreamMessage(upstream), "upstream_error", "image_generation_failed");
@@ -74,7 +75,7 @@ function toResponsesRequest(request: ImageGenerationRequest, responseModel: stri
     input: [{ role: "user", content: [{ type: "input_text", text: request.prompt!.trim() }] }],
     tools: [{
       type: "image_generation",
-      model: request.model ?? "gpt-image-2.5-flare",
+      model: request.model ?? DEFAULT_IMAGE_MODEL,
       quality: request.quality ?? "auto",
       size: request.size ?? "auto",
       background: request.background ?? "auto",

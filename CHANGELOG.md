@@ -16,12 +16,37 @@
 - Opt-in live subscription smoke suite (`npm run test:live`) for text,
   streaming, tools, and optional image generation.
 - OpenRouter-style provider-prefixed model ids through `GET /v1/models`.
+- OpenRouter drop-in compatibility for `/v1/chat/completions`:
+  - Dotted Claude model ids (`anthropic/claude-sonnet-4.6`).
+  - `stop`, native on Claude and applied by the router where the provider
+    cannot (Codex, whitespace-only sequences on Claude).
+  - `reasoning` / `reasoning_effort` / `include_reasoning`, with reasoning
+    returned as `reasoning` and `reasoning_details` and accepted back in tool
+    loops. Claude models without adaptive thinking fall back to a budget.
+  - Image generation in chat with `modalities: ["image", "text"]`.
+  - PDF and text `file` parts, and `cache_control` passthrough to Claude.
+  - Usage details (`cached_tokens`, `cache_write_tokens`, `reasoning_tokens`,
+    `cost`), `provider`, `native_finish_reason`, numeric error codes and
+    OpenRouter mid-stream error chunks.
 - Individual API keys with token quotas over 5-hour, 7-day and 30-day windows,
   managed with `cc-router keys`.
 - Usage history persisted to `~/.cc-router/router.db`: raw events for 35 days
   plus hourly rollups kept indefinitely.
 - HTTP 429 with `retry-after` and `x-ccrouter-quota-*` headers when a key
   exhausts a window.
+
+### Changed
+
+- Error bodies on OpenAI-compatible paths use a numeric `code` equal to the
+  HTTP status (OpenRouter style); the former string code is in
+  `metadata.reason`.
+- The stream usage chunk now has an empty `choices` array, as OpenAI sends it.
+- `prompt_tokens` for Claude now includes cache reads and writes.
+
+### Fixed
+
+- Non-streamed ChatGPT answers could come back empty when the Codex backend
+  sent its output only as `output_item.done` events.
 
 ### Compatibility
 

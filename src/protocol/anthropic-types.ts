@@ -3,6 +3,7 @@ export type AnthropicRole = "user" | "assistant";
 export interface AnthropicTextBlock {
   type: "text";
   text: string;
+  cache_control?: { type: "ephemeral"; ttl?: string };
 }
 
 export interface AnthropicImageBlock {
@@ -52,4 +53,7 @@ export interface AnthropicMessagesRequest {
   top_p?: number;
   tool_choice?: { type: "auto" | "any" | "none" | "tool"; name?: string; disable_parallel_tool_use?: boolean };
   metadata?: { user_id?: string };
+  stop_sequences?: string[];
+  thinking?: Record<string, unknown>;
+  output_config?: { effort?: string };
 }

@@ -52,7 +52,8 @@ function sameSecret(a: string, b: string): boolean {
 
 function sendError(req: Request, res: Response, status: number, type: string, code: string, message: string): void {
   if (isOpenAIPath(req.path)) {
-    res.status(status).json({ error: { message, type, param: null, code } });
+    // OpenRouter shape: numeric code equal to the HTTP status; the reason stays in metadata.
+    res.status(status).json({ error: { message, type, param: null, code: status, metadata: { reason: code } } });
   } else {
     res.status(status).json({ type: "error", error: { type, message } });
   }

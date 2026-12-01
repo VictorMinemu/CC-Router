@@ -18,6 +18,14 @@ const CLAUDE_ALIASES: Record<string, string> = {
   "claude/opus": "claude-opus-4-1",
 };
 
+/**
+ * OpenRouter writes Claude versions with dots (claude-sonnet-4.6); Anthropic
+ * uses dashes (claude-sonnet-4-6). Accept both.
+ */
+function anthropicModelId(model: string): string {
+  return model.startsWith("claude-") ? model.replace(/(\d)\.(?=\d)/g, "$1-") : model;
+}
+
 function cleanModel(model: string | undefined): string | undefined {
   const trimmed = model?.trim();
   return trimmed ? trimmed : undefined;
@@ -44,13 +52,13 @@ export function parseModelRef(model: string | undefined, config: ModelRoutingCon
       publicModel,
       upstreamModel: config.anthropicAliases?.[publicModel]
         ?? config.anthropicAliases?.[anthropicModel]
-        ?? anthropicModel,
+        ?? anthropicModelId(anthropicModel),
     };
   }
 
   return {
     provider: "anthropic_subscription",
     publicModel,
-    upstreamModel: config.anthropicAliases?.[publicModel] ?? CLAUDE_ALIASES[publicModel] ?? publicModel,
+    upstreamModel: config.anthropicAliases?.[publicModel] ?? CLAUDE_ALIASES[publicModel] ?? anthropicModelId(publicModel),
   };
 }
