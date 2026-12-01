@@ -76,6 +76,8 @@ export type OpenAIResponseOutputItem = OpenAIResponseOutputMessage | OpenAIFunct
 export interface OpenAIResponseCompleted {
   id: string;
   model?: string;
+  status?: "completed" | "incomplete" | "failed" | "in_progress";
+  incomplete_details?: { reason?: string } | null;
   output?: OpenAIResponseOutputItem[];
   usage?: {
     input_tokens?: number;

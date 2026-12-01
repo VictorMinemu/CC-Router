@@ -28,6 +28,7 @@ import { mountModelsRoute } from "./models-server.js";
 import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
 import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
+import type { OpenAIUsage } from "./openai-usage.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
 
@@ -589,13 +590,51 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
   });
 
-  const recordOpenAIUsage = (
+  /**
+   * Shared account-health reaction to an Anthropic status, used by the proxied
+   * /v1/messages path and by /v1/chat/completions. Returns a log description
+   * when the status is a problem, or null.
+   */
+  const noteAnthropicAccountStatus = (account: Account, status: number, retryAfterSeconds?: number): string | null => {
+    if (status === 401) {
+      // Token invalid or expired mid-request: refresh in the background so the next request succeeds.
+      stats.totalErrors++;
+      account.errorCount++;
+      logError(account.id, 401, "Token invalid — scheduling background refresh");
+      refreshAccountToken(account).then(ok => {
+        if (ok) saveAccounts(pool.getAll());
+      }).catch(console.error);
+      return "token invalid";
+    }
+    if (status === 429) {
+      const cooldown = retryAfterSeconds && retryAfterSeconds > 0 ? retryAfterSeconds : 60;
+      stats.totalErrors++;
+      account.errorCount++;
+      logError(account.id, 429, `Rate limited — cooldown ${cooldown}s`);
+      account.busy = true;
+      setTimeout(() => { account.busy = false; }, cooldown * 1_000);
+      return `rate limited — cooldown ${cooldown}s`;
+    }
+    if (status === 529) {
+      stats.totalErrors++;
+      account.errorCount++;
+      logError(account.id, 529, "Service overloaded — cooldown 30s");
+      account.busy = true;
+      setTimeout(() => { account.busy = false; }, 30_000);
+      return "service overloaded — cooldown 30s";
+    }
+    return null;
+  };
+
+  const recordGatewayUsage = (
     req: Request,
-    details: { accountId: string; model: string; statusCode: number; usage: { inputTokens: number; outputTokens: number } },
+    details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage },
   ): void => {
     const ts = Date.now();
     const keyId = req._ccKeyId ?? null;
-    const tokens = details.usage.inputTokens + details.usage.outputTokens;
+    // Same billable definition as the proxied path: input + output + cache.
+    const u = details.usage;
+    const tokens = u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheCreationTokens ?? 0);
     if (keyId && keys.registry) keys.registry.recordUsage(keyId, ts, tokens);
     keys.writer?.enqueue({
       ts,
@@ -604,13 +643,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       model: details.model,
       inputTokens: details.usage.inputTokens,
       outputTokens: details.usage.outputTokens,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
+      cacheReadTokens: details.usage.cacheReadTokens ?? 0,
+      cacheCreationTokens: details.usage.cacheCreationTokens ?? 0,
       statusCode: details.statusCode,
       durationMs: req._startTime ? ts - req._startTime : 0,
       path: req.path,
       source: req.headers["x-claude-code-session-id"] ? "cli" : "api",
-      error: details.statusCode >= 400 ? `OpenAI upstream returned ${details.statusCode}` : null,
+      error: details.statusCode >= 400 ? `Upstream provider returned ${details.statusCode}` : null,
     });
   };
 
@@ -627,28 +666,33 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     },
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
+    onAnthropicStatus: (account, status, details) => {
+      noteAnthropicAccountStatus(account, status, details.retryAfterSeconds);
+      const rl = extractRateLimits(details.headers);
+      if (rl) account.rateLimits = rl;
+    },
   });
 
   mountResponsesRoutes(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
   });
 
   mountImagesRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
   });
 
   mountMessagesCrossProviderRoute(app, {
     getOpenAIAccount: pickOpenAIAccount,
     prepareOpenAIAccount: (account) => prepareOpenAIAccountForRequest(account, openAIAccounts, saveOpenAIAccounts),
     modelRouting,
-    onUsage: recordOpenAIUsage,
+    onUsage: recordGatewayUsage,
   });
 
   // ─── Proxy middleware ──────────────────────────────────────────────────────
@@ -723,40 +767,11 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         pendingLog.statusCode = status;
         if (durationMs !== undefined) pendingLog.durationMs = durationMs;
 
-        if (status === 401) {
-          // Token invalid or expired mid-request.
-          // Forward the 401 to the client (Claude Code will retry on 401).
-          // Schedule a background refresh so the next request succeeds.
-          stats.totalErrors++;
-          account.errorCount++;
+        const retryAfter = Number(proxyRes.headers["retry-after"]);
+        const problem = noteAnthropicAccountStatus(account, status, Number.isFinite(retryAfter) ? retryAfter : undefined);
+        if (problem) {
           pendingLog.type = "error";
-          pendingLog.details = "token invalid";
-          logError(account.id, 401, "Token invalid — scheduling background refresh");
-
-          refreshAccountToken(account).then(ok => {
-            if (ok) saveAccounts(pool.getAll());
-          }).catch(console.error);
-        } else if (status === 429) {
-          // Rate limited — put account on cooldown for Retry-After seconds.
-          stats.totalErrors++;
-          account.errorCount++;
-          const retryAfter = Number(proxyRes.headers["retry-after"] ?? 60);
-          pendingLog.type = "error";
-          pendingLog.details = `rate limited — cooldown ${retryAfter}s`;
-          logError(account.id, 429, `Rate limited — cooldown ${retryAfter}s`);
-
-          account.busy = true;
-          setTimeout(() => { account.busy = false; }, retryAfter * 1_000);
-        } else if (status === 529) {
-          // Anthropic service overloaded — short cooldown on this account.
-          stats.totalErrors++;
-          account.errorCount++;
-          pendingLog.type = "error";
-          pendingLog.details = "service overloaded — cooldown 30s";
-          logError(account.id, 529, "Service overloaded — cooldown 30s");
-
-          account.busy = true;
-          setTimeout(() => { account.busy = false; }, 30_000);
+          pendingLog.details = problem;
         }
 
         // ── Capture rate limit utilization from response headers ────────────

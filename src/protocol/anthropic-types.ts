@@ -50,6 +50,6 @@ export interface AnthropicMessagesRequest {
   stream?: boolean;
   temperature?: number;
   top_p?: number;
-  tool_choice?: { type: "auto" | "any" | "none" | "tool"; name?: string };
+  tool_choice?: { type: "auto" | "any" | "none" | "tool"; name?: string; disable_parallel_tool_use?: boolean };
   metadata?: { user_id?: string };
 }

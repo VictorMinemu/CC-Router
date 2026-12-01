@@ -1,4 +1,4 @@
-export interface OpenAIUsage { inputTokens: number; outputTokens: number; }
+export interface OpenAIUsage { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheCreationTokens?: number; }
 export async function readOpenAIUsage(response: Response): Promise<OpenAIUsage> {
   try {
     const text = await response.text();
