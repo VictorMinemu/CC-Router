@@ -321,6 +321,7 @@ cc-router docker up --build  Rebuild cc-router image before starting
 cc-router docker down        Stop Docker containers
 cc-router docker logs        Tail all Docker logs
 cc-router docker ps          Show container status
+cc-router docker keys ...    Manage API keys inside the container (keys live on the cc-router-data volume)
 cc-router docker restart [service]  Restart a service
 ```
 

@@ -8,8 +8,13 @@ services:
     volumes:
       # Mount accounts.json read-write: cc-router must update it when tokens rotate
       - ${HOME}/.cc-router/accounts.json:/app/accounts.json
+      # API keys and usage history (SQLite). A named volume, not the host file:
+      # SQLite WAL shared memory is not safe across the Docker Desktop VM.
+      # Manage keys inside the container with: cc-router docker keys <command>
+      - cc-router-data:/data
     environment:
       - PORT=3456
+      - DB_PATH=/data/router.db
       - LITELLM_URL=http://litellm:4000
       - ACCOUNTS_PATH=/app/accounts.json
       - NODE_ENV=production
@@ -43,3 +48,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+
+volumes:
+  cc-router-data:
