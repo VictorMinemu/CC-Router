@@ -27,6 +27,7 @@ import { mountMessagesCrossProviderRoute } from "./messages-cross-route.js";
 import { mountModelsRoute } from "./models-server.js";
 import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
+import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
 
@@ -676,6 +677,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         // not x-api-key. Having both set can cause conflicts at Anthropic's side.
         proxyReq.removeHeader("x-api-key");
 
+        // Ask for an uncompressed body so usage can be read cheaply. Compressed
+        // bodies are still decoded for accounting if an upstream ignores this.
+        proxyReq.removeHeader("accept-encoding");
+
         // CRITICAL: api.anthropic.com requires the "oauth-2025-04-20" beta flag to
         // accept OAuth tokens (sk-ant-oat01-*). Without it the request is rejected
         // with "OAuth authentication is currently not supported."
@@ -761,91 +766,36 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         const entry = pendingLog as LogEntry;
         stats.addLog(entry);
 
-        // ── Capture token usage from Anthropic response body ─────────────────
-        // SSE streams carry usage across two events:
-        //   message_start  → input_tokens, cache_read/creation_input_tokens
-        //   message_delta   → output_tokens
-        // Non-streaming JSON carries all fields in a single usage object.
-        // We use incremental line parsing (not buffering) so we can capture
-        // both events without holding the full stream in memory.
-        const contentType = String(proxyRes.headers["content-type"] ?? "");
-        const encoding = String(proxyRes.headers["content-encoding"] ?? "");
-        const isCompressed = /gzip|br|deflate/.test(encoding);
-
-        if (!isCompressed && (contentType.includes("text/event-stream") || contentType.includes("application/json"))) {
-          const isSSE = contentType.includes("text/event-stream");
-
-          if (isSSE) {
-            let lineBuf = "";
-            let gotInput = false;
-            let gotOutput = false;
-
-            proxyRes.on("data", (chunk: Buffer) => {
-              if (gotInput && gotOutput) return;
-              lineBuf += chunk.toString("utf8");
-              const lines = lineBuf.split("\n");
-              lineBuf = lines.pop() ?? ""; // keep incomplete last line
-
-              for (const line of lines) {
-                if (!line.startsWith("data: ")) continue;
-                try {
-                  const evt = JSON.parse(line.slice(6)) as {
-                    type?: string;
-                    message?: { usage?: Record<string, number> };
-                    usage?: Record<string, number>;
-                  };
-                  if (!gotInput && evt.type === "message_start" && evt.message?.usage) {
-                    applyInputUsage(entry, evt.message.usage);
-                    gotInput = true;
-                  }
-                  if (!gotOutput && evt.type === "message_delta" && evt.usage) {
-                    applyOutputUsage(entry, evt.usage);
-                    gotOutput = true;
-                  }
-                } catch { /* partial JSON across chunk boundary — next chunk will complete it */ }
-              }
+        // ── Capture token usage for stats and per-key quota ──────────────────
+        // Decodes compressed bodies on a side branch and reports even when the
+        // client disconnects early, so usage cannot be hidden from the quota.
+        captureAnthropicUsage(proxyRes as IncomingMessage & { headers: Record<string, unknown> }, {
+          onInput: (usage) => applyInputUsage(entry, usage),
+          onOutput: (usage) => applyOutputUsage(entry, usage),
+          onFinish: () => {
+            const keyId = (req as Request)._ccKeyId ?? null;
+            const inputTokens = entry.inputTokens ?? 0;
+            const outputTokens = entry.outputTokens ?? 0;
+            const cacheReadTokens = entry.cacheReadTokens ?? 0;
+            const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
+            const tokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
+            if (keyId && keys.registry) keys.registry.recordUsage(keyId, entry.ts, tokens);
+            keys.writer?.enqueue({
+              ts: entry.ts,
+              keyId,
+              accountId: entry.accountId,
+              model: entry.model,
+              inputTokens,
+              outputTokens,
+              cacheReadTokens,
+              cacheCreationTokens,
+              statusCode: entry.statusCode ?? 0,
+              durationMs: entry.durationMs ?? 0,
+              path: entry.path ?? "",
+              source: entry.source ?? "",
+              error: entry.type === "error" ? (entry.details ?? null) : null,
             });
-          } else {
-            // Non-streaming JSON: buffer full body then parse once
-            let buf = "";
-            proxyRes.on("data", (chunk: Buffer) => { buf += chunk.toString("utf8"); });
-            proxyRes.on("end", () => {
-              try {
-                const body = JSON.parse(buf) as { usage?: Record<string, number> };
-                if (body.usage) {
-                  applyInputUsage(entry, body.usage);
-                  applyOutputUsage(entry, body.usage);
-                }
-              } catch { /* ignore */ }
-            });
-          }
-        }
-
-        // Registered after the JSON parser's end listener so usage counters are
-        // complete before accounting. SSE counters are populated on data events.
-        proxyRes.on("end", () => {
-          const keyId = (req as Request)._ccKeyId ?? null;
-          const inputTokens = entry.inputTokens ?? 0;
-          const outputTokens = entry.outputTokens ?? 0;
-          const cacheReadTokens = entry.cacheReadTokens ?? 0;
-          const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
-          const tokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
-          if (keyId && keys.registry) keys.registry.recordUsage(keyId, entry.ts, tokens);
-          keys.writer?.enqueue({
-            ts: entry.ts,
-            keyId,
-            accountId: entry.accountId,
-            model: entry.model,
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheCreationTokens,
-            statusCode: entry.statusCode ?? 0,
-            durationMs: entry.durationMs ?? 0,
-            path: entry.path ?? "",
-            source: entry.source ?? "",
-            error: entry.type === "error" ? (entry.details ?? null) : null,
-          });
+          },
         });
       },
 
