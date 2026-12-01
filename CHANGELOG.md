@@ -1,3 +1,41 @@
+## 0.8.2 (2026-12-01)
+
+The Anthropic Messages API (`/v1/messages`) with ChatGPT models now behaves like the
+real API, so Anthropic SDKs and Claude Code work with them. `/v1/responses` follows the
+OpenAI API more closely for Codex clients.
+
+### Fixed
+
+- **`input_tokens` was always 0 when streaming from an OpenAI model**, so Claude Code
+  could not track its context. `message_start` now carries an estimate and
+  `message_delta` the real count, with `cache_read_input_tokens`.
+- **A bare OpenAI model id or alias on `/v1/messages` (`gpt-6.2-sol`, `codex`) still went
+  to the Claude pool.** It now goes to OpenAI.
+- **A response cut off by `max_tokens` failed with a 502.** It now ends with
+  `stop_reason: "max_tokens"`, streaming or not.
+- **Malformed requests and OpenAI errors came back as `502 api_error`**, which clients
+  retry. A malformed request now gets `400 invalid_request_error` before reaching
+  OpenAI, and an OpenAI error keeps its status and message in the Anthropic error shape.
+- `/v1/messages/count_tokens` failed for OpenAI models. It now returns an estimate.
+- **A conversation larger than the OpenAI model's context window failed with a generic
+  error.** It now gets Anthropic's `prompt is too long` error, which Claude Code answers
+  by compacting the conversation and retrying.
+- Streams from OpenAI models send `ping` events while the model reasons, so clients
+  that abort a silent stream no longer cut long answers off.
+- Anthropic server tools (`web_search`, `web_fetch`, code execution) were silently
+  dropped and the model answered without them. They now get a 400 explaining why.
+- Errors use the standard error types: no account available is `overloaded_error` on
+  `/v1/messages` and `server_error` on `/v1/responses`.
+- Gateway usage separates cached input tokens from new ones, as for Claude.
+
+### Added
+
+- `/v1/messages` with OpenAI models maps `tool_choice`, `disable_parallel_tool_use`,
+  `output_config.effort` and `thinking`, mid-conversation `system` messages, PDF and
+  text documents, and images returned inside `tool_result`.
+- `/v1/responses` accepts `input` as a plain string, and returns errors as the OpenAI
+  error object. A Claude model there gets a 400 pointing to `/v1/messages`.
+
 ## 0.8.1 (2026-12-01)
 
 ### Fixed

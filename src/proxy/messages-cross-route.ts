@@ -13,6 +13,16 @@ import type { OpenAISubscriptionAccount } from "../providers/openai/token-refres
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { ModelCatalog } from "../providers/model-catalog.js";
 import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.js";
+import {
+  anthropicError,
+  anthropicErrorType,
+  estimateAnthropicInputTokens,
+  isContextLengthError,
+  promptTooLongMessage,
+  upstreamErrorCode,
+  upstreamErrorMessage,
+  validateAnthropicMessagesRequest,
+} from "../protocol/anthropic-compat.js";
 
 declare module "express-serve-static-core" {
   interface Request {
@@ -21,6 +31,8 @@ declare module "express-serve-static-core" {
 }
 
 type ForwardOpenAI = typeof forwardOpenAICodexResponse;
+
+const PING_INTERVAL_MS = 10_000;
 
 export interface MessagesCrossProviderRouteOptions {
   getOpenAIAccount: () => OpenAISubscriptionAccount | null;
@@ -32,24 +44,42 @@ export interface MessagesCrossProviderRouteOptions {
   onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
 }
 
-function isAnthropicMessagesRequest(value: unknown): value is AnthropicMessagesRequest {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    Array.isArray((value as { messages?: unknown }).messages)
-  );
+/**
+ * An error from OpenAI, in the Anthropic shape and status. A rejected account
+ * token becomes a retryable 502: the client's own key is fine, and Anthropic
+ * clients treat 401 as "sign in again".
+ */
+async function sendUpstreamError(upstream: globalThis.Response, res: Response): Promise<void> {
+  const text = await upstream.text().catch(() => "");
+  const message = upstreamErrorMessage(text);
+  if (isContextLengthError(upstreamErrorCode(text), message)) {
+    res.status(400).json(anthropicError("invalid_request_error", promptTooLongMessage(message)));
+    return;
+  }
+  const status = upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status;
+  const retryAfter = upstream.headers.get("retry-after");
+  if (retryAfter) res.setHeader("retry-after", retryAfter);
+  res.status(status).json(anthropicError(
+    status === 502 ? "api_error" : anthropicErrorType(status),
+    `OpenAI returned HTTP ${upstream.status}${message ? `: ${message}` : ""}`,
+  ));
 }
 
 async function sendOpenAIAsAnthropic(
   upstream: globalThis.Response,
   res: Response,
   requestedStream: boolean,
+  estimatedInputTokens: number,
 ): Promise<void> {
+  if (!upstream.ok) {
+    await sendUpstreamError(upstream, res);
+    return;
+  }
   try {
     const contentType = upstream.headers.get("content-type") ?? "";
     if (contentType.includes("text/event-stream")) {
       if (requestedStream) {
-        await sendOpenAIStreamAsAnthropic(upstream, res);
+        await sendOpenAIStreamAsAnthropic(upstream, res, estimatedInputTokens);
         return;
       }
 
@@ -68,13 +98,11 @@ async function sendOpenAIAsAnthropic(
     res.status(upstream.status).json(openAIResponseToAnthropicMessage(json));
   } catch (error) {
     if (!(error instanceof OpenAIProtocolError) || res.headersSent) throw error;
-    res.status(502).json({
-      type: "error",
-      error: {
-        type: "api_error",
-        message: "Invalid or incomplete response from OpenAI",
-      },
-    });
+    if (isContextLengthError(undefined, error.message)) {
+      res.status(400).json(anthropicError("invalid_request_error", promptTooLongMessage(error.message)));
+      return;
+    }
+    res.status(502).json(anthropicError("api_error", `Invalid or incomplete response from OpenAI: ${error.message}`));
   }
 }
 
@@ -90,6 +118,8 @@ async function collectOpenAIStreamAsAnthropicMessage(upstream: globalThis.Respon
   let model = "";
   let usage: OpenAIResponseCompleted["usage"] = {};
   let completed = false;
+  let status = "completed" as OpenAIResponseCompleted["status"];
+  let incompleteDetails: OpenAIResponseCompleted["incomplete_details"] = null;
   const textByIndex = new Map<number, string>();
   const refusalByIndex = new Map<number, string>();
   const argumentsByIndex = new Map<number, string>();
@@ -108,6 +138,8 @@ async function collectOpenAIStreamAsAnthropicMessage(upstream: globalThis.Respon
         id?: string;
         model?: string;
         usage?: OpenAIResponseCompleted["usage"];
+        incomplete_details?: OpenAIResponseCompleted["incomplete_details"];
+        error?: { message?: string } | null;
       };
     };
     const outputIndex = openAIEvent.output_index ?? 0;
@@ -177,16 +209,20 @@ async function collectOpenAIStreamAsAnthropicMessage(upstream: globalThis.Respon
       return;
     }
 
-    if (openAIEvent.type === "response.completed") {
+    if (openAIEvent.type === "response.completed" || openAIEvent.type === "response.incomplete") {
       completed = true;
+      if (openAIEvent.type === "response.incomplete") {
+        status = "incomplete";
+        incompleteDetails = openAIEvent.response?.incomplete_details ?? null;
+      }
       id = openAIEvent.response?.id ?? id;
       model = openAIEvent.response?.model ?? model;
       usage = openAIEvent.response?.usage ?? usage;
       return;
     }
 
-    if (openAIEvent.type === "response.failed" || openAIEvent.type === "response.incomplete") {
-      throw new OpenAIProtocolError("OpenAI response stream did not complete successfully");
+    if (openAIEvent.type === "response.failed") {
+      throw new OpenAIProtocolError(openAIEvent.response?.error?.message ?? "OpenAI response failed");
     }
   };
 
@@ -204,7 +240,7 @@ async function collectOpenAIStreamAsAnthropicMessage(upstream: globalThis.Respon
     parseSseLines(remainder + tail + "\n").events.forEach(applyEvent);
   }
 
-  if (!completed || pendingCallsByIndex.size > 0) {
+  if (!completed || (status !== "incomplete" && pendingCallsByIndex.size > 0)) {
     throw new OpenAIProtocolError("OpenAI response stream ended before completion");
   }
 
@@ -230,16 +266,16 @@ async function collectOpenAIStreamAsAnthropicMessage(upstream: globalThis.Respon
       }] : [];
     });
 
-  return openAIResponseToAnthropicMessage({ id, model, output, usage });
+  return openAIResponseToAnthropicMessage({ id, model, output, usage, status, incomplete_details: incompleteDetails });
 }
 
-async function sendOpenAIStreamAsAnthropic(upstream: globalThis.Response, res: Response): Promise<void> {
+async function sendOpenAIStreamAsAnthropic(upstream: globalThis.Response, res: Response, estimatedInputTokens: number): Promise<void> {
   res.status(upstream.status);
   res.setHeader("content-type", "text/event-stream");
   res.setHeader("cache-control", "no-cache");
   res.flushHeaders?.();
 
-  const normalizer = createOpenAIStreamToAnthropicNormalizer();
+  const normalizer = createOpenAIStreamToAnthropicNormalizer({ estimatedInputTokens });
   const reader = upstream.body?.getReader();
   if (!reader) {
     res.end();
@@ -249,22 +285,32 @@ async function sendOpenAIStreamAsAnthropic(upstream: globalThis.Response, res: R
   const decoder = new TextDecoder();
   let remainder = "";
   let completed = false;
+  // OpenAI sends nothing while a model reasons; Anthropic clients abort a
+  // silent stream, so keep it alive the way the Anthropic API does.
+  const keepAlive = setInterval(() => { res.write(encodeSseEvent({ type: "ping" })); }, PING_INTERVAL_MS);
+  keepAlive.unref?.();
 
-  const writeProtocolError = () => {
-    res.write(encodeSseEvent({
-      type: "error",
-      error: {
-        type: "api_error",
-        message: "Invalid or incomplete response from OpenAI",
-      },
-    }));
+  const writeProtocolError = (detail?: string) => {
+    res.write(encodeSseEvent(anthropicError(
+      "api_error",
+      `Invalid or incomplete response from OpenAI${detail ? `: ${detail}` : ""}`,
+    )));
   };
 
   const forwardEvent = (event: unknown) => {
     const eventType = typeof event === "object" && event !== null
       ? (event as { type?: unknown }).type
       : undefined;
-    if (eventType === "response.completed") completed = true;
+    if (eventType === "response.completed" || eventType === "response.incomplete") completed = true;
+    if (eventType === "response.failed") {
+      const failure = (event as { response?: { error?: { message?: string; code?: string } } }).response?.error;
+      if (isContextLengthError(failure?.code, failure?.message ?? "")) {
+        res.write(encodeSseEvent(anthropicError("invalid_request_error", promptTooLongMessage(failure?.message ?? "context window exceeded"))));
+        completed = true;
+        return;
+      }
+      throw new OpenAIProtocolError(failure?.message ?? "OpenAI response failed");
+    }
     for (const mapped of normalizer.convert(event as Parameters<typeof normalizer.convert>[0])) {
       res.write(encodeSseEvent(mapped));
     }
@@ -295,8 +341,9 @@ async function sendOpenAIStreamAsAnthropic(upstream: globalThis.Response, res: R
     }
   } catch (error) {
     if (!(error instanceof OpenAIProtocolError)) throw error;
-    writeProtocolError();
+    writeProtocolError(error.message);
   } finally {
+    clearInterval(keepAlive);
     res.end();
   }
 }
@@ -308,77 +355,91 @@ export function mountMessagesCrossProviderRoute(
   const forwardOpenAI = opts.forwardOpenAI ?? forwardOpenAICodexResponse;
   const prepareOpenAIAccount = opts.prepareOpenAIAccount ?? (async () => true);
 
-  app.post(
-    "/v1/messages",
-    express.json({
-      limit: "10mb",
-      verify: (req, _res, buf) => {
-        (req as Request)._ccRawBody = Buffer.from(buf);
-      },
-    }),
-    async (req: Request, res: Response, next: NextFunction) => {
-      if (!isAnthropicMessagesRequest(req.body)) {
-        res.status(400).json({
-          type: "error",
-          error: {
-            type: "invalid_request_error",
-            message: "Expected Anthropic Messages request with messages array",
-          },
-        });
-        return;
-      }
-
-      const route = selectRoute(req.body.model, opts.modelRouting);
-      if (route.provider !== "openai_subscription") {
-        next();
-        return;
-      }
-      let request = req.body;
-      if (opts.catalog) {
-        const resolved = await opts.catalog.resolve(req.body.model);
-        if (!resolved.ok || resolved.provider !== "openai_subscription") {
-          res.status(resolved.ok ? 404 : resolved.status).json({
-            type: "error",
-            error: { type: "not_found_error", message: resolved.ok ? `The model "${req.body.model}" is not an OpenAI model` : resolved.message },
-          });
-          return;
-        }
-        request = { ...req.body, model: resolved.publicId };
-      }
-
-      const account = opts.getOpenAIAccount();
-      if (!account) {
-        res.status(503).json({
-          type: "error",
-          error: {
-            type: "no_accounts",
-            message: "No OpenAI subscription accounts are configured",
-          },
-        });
-        return;
-      }
-
-      const ready = await prepareOpenAIAccount(account);
-      if (!ready) {
-        res.status(401).json({
-          type: "error",
-          error: {
-            type: "authentication_error",
-            message: "OpenAI subscription token refresh failed",
-          },
-        });
-        return;
-      }
-
-      const body = anthropicToOpenAIResponses(request, opts.modelRouting);
-      const upstream = await forwardOpenAI({
-        account,
-        body,
-        stream: body.stream === true,
-      });
-      const usage = readOpenAIUsage(upstream.clone());
-      await sendOpenAIAsAnthropic(upstream, res, request.stream === true);
-      opts.onUsage?.(req, { accountId: account.id, model: body.model, statusCode: upstream.status, usage: await usage });
+  const jsonBody = express.json({
+    limit: "10mb",
+    verify: (req, _res, buf) => {
+      (req as Request)._ccRawBody = Buffer.from(buf);
     },
-  );
+  });
+
+  /**
+   * The OpenAI model a request names, or null when it is a Claude request for
+   * the proxied path. Bare ids (gpt-6.2-sol, codex) are checked against the
+   * live OpenAI catalog, so they work without the openai/ prefix.
+   */
+  const resolveOpenAIModel = async (model: unknown, res: Response): Promise<string | null | false> => {
+    const requested = typeof model === "string" ? model.trim() : "";
+    const route = selectRoute(requested || undefined, opts.modelRouting);
+    const prefixed = route.provider === "openai_subscription";
+    const maybeOpenAI = prefixed || (!!requested && !requested.includes("/") && !/^claude/i.test(requested));
+    if (!maybeOpenAI) return null;
+    if (!opts.catalog) return prefixed ? requested : null;
+
+    const resolved = await opts.catalog.resolve(requested);
+    if (resolved.ok && resolved.provider === "openai_subscription") return resolved.publicId;
+    if (!prefixed) return null;
+    res.status(resolved.ok ? 404 : resolved.status).json(anthropicError(
+      "not_found_error",
+      resolved.ok ? `The model "${requested}" is not an OpenAI model` : resolved.message,
+    ));
+    return false;
+  };
+
+  // OpenAI has no token counter for subscriptions: estimate, as Claude Code
+  // only needs it to size the context.
+  app.post("/v1/messages/count_tokens", jsonBody, async (req: Request, res: Response, next: NextFunction) => {
+    const body = req.body as Partial<AnthropicMessagesRequest> | undefined;
+    const model = await resolveOpenAIModel(body?.model, res);
+    if (model === false) return;
+    if (model === null) {
+      next();
+      return;
+    }
+    if (!Array.isArray(body?.messages) || body.messages.length === 0) {
+      res.status(400).json(anthropicError("invalid_request_error", "messages: at least one message is required"));
+      return;
+    }
+    res.json({ input_tokens: estimateAnthropicInputTokens(body as AnthropicMessagesRequest) });
+  });
+
+  app.post("/v1/messages", jsonBody, async (req: Request, res: Response, next: NextFunction) => {
+    const model = await resolveOpenAIModel((req.body as { model?: unknown } | undefined)?.model, res);
+    if (model === false) return;
+    if (model === null) {
+      next();
+      return;
+    }
+
+    const invalid = validateAnthropicMessagesRequest(req.body);
+    if (invalid) {
+      res.status(400).json(anthropicError("invalid_request_error", invalid));
+      return;
+    }
+    const request: AnthropicMessagesRequest = { ...(req.body as AnthropicMessagesRequest), model };
+
+    const account = opts.getOpenAIAccount();
+    if (!account) {
+      res.status(503).json(anthropicError("overloaded_error", "No OpenAI subscription account is available. Add one with: cc-router accounts login-openai"));
+      return;
+    }
+
+    const ready = await prepareOpenAIAccount(account);
+    if (!ready) {
+      res.status(502).json(anthropicError(
+        "api_error",
+        account.lastError ?? `OpenAI account "${account.id}" could not refresh its token`,
+      ));
+      return;
+    }
+
+    const body = anthropicToOpenAIResponses(request, opts.modelRouting);
+    const upstream = await forwardOpenAI({
+      account,
+      body,
+      stream: body.stream === true,
+    });
+    const usage = readOpenAIUsage(upstream.clone());
+    await sendOpenAIAsAnthropic(upstream, res, request.stream === true, estimateAnthropicInputTokens(request));
+    opts.onUsage?.(req, { accountId: account.id, model: body.model, statusCode: upstream.status, usage: await usage });
+  });
 }

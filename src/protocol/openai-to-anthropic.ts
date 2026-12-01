@@ -26,6 +26,7 @@ function parseArguments(args: string): unknown {
 
 function messageContentToAnthropic(message: OpenAIInputMessage): AnthropicContent {
   const blocks = message.content.map((block): AnthropicTextBlock | AnthropicImageBlock => {
+    if (block.type === "input_file") return { type: "text", text: block.filename ? `[file: ${block.filename}]` : "[file]" };
     if (block.type !== "input_image") return { type: "text", text: block.text };
     const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,(.+)$/.exec(block.image_url);
     return match
@@ -80,7 +81,7 @@ function inputItemsToAnthropicMessages(input: OpenAIInputItem[]): AnthropicMessa
       const content = messageContentToAnthropic(item);
       append(normalizeRole(item.role), typeof content === "string"
         ? [{ type: "text", text: content }]
-        : content);
+        : content as AnthropicBlock[]);
     }
   }
 
