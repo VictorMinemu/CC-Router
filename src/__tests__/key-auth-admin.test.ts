@@ -86,6 +86,17 @@ describe("admin routes require the admin secret", () => {
     expect(res.statusCode).toBe(403);
   });
 
+  it("cannot be bypassed with different letter case (Express routes case-insensitively)", () => {
+    const { mw, serviceKey } = makeSetup({ legacySecret: "admin" });
+    for (const path of ["/CC-Router/accounts", "/cc-ROUTER/models"]) {
+      const res = makeRes();
+      const next = vi.fn();
+      mw(makeReq(path, { authorization: `Bearer ${serviceKey}` }), res, next);
+      expect(res.statusCode).toBe(403);
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
+
   it("keeps health public", () => {
     const { mw } = makeSetup({ legacySecret: "admin" });
     const next = vi.fn();

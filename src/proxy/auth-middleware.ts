@@ -31,12 +31,18 @@ export function extractPresentedSecret(headers: Record<string, unknown>): string
   return typeof headers["x-api-key"] === "string" ? headers["x-api-key"] : "";
 }
 
+/** Express routes case-insensitively, so every path decision uses the lowercased path. */
+function normalizePath(path: string): string {
+  return path.toLowerCase();
+}
+
 function isOpenAIPath(path: string): boolean {
-  return OPENAI_PATHS.some(prefix => path === prefix || path.startsWith(prefix));
+  const p = normalizePath(path);
+  return OPENAI_PATHS.some(prefix => p === prefix || p.startsWith(prefix));
 }
 
 function isAdminPath(path: string): boolean {
-  return path.startsWith("/cc-router/");
+  return normalizePath(path).startsWith("/cc-router/");
 }
 
 function isLoopback(req: Request): boolean {
@@ -61,12 +67,12 @@ const unauthorized = (req: Request, res: Response, message = "Invalid or missing
   sendError(req, res, 401, "authentication_error", "authentication_error", message);
 
 export function createKeyAuthMiddleware(opts: KeyAuthOptions): RequestHandler {
-  const exempt = new Set(opts.exemptPaths ?? DEFAULT_EXEMPT);
+  const exempt = new Set((opts.exemptPaths ?? DEFAULT_EXEMPT).map(normalizePath));
   const now = opts.now ?? Date.now;
   const { registry, legacySecret } = opts;
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (exempt.has(req.path)) return next();
+    if (exempt.has(normalizePath(req.path))) return next();
     const presented = extractPresentedSecret(req.headers as Record<string, unknown>);
 
     // The admin secret is accepted everywhere, including when the store is down.
