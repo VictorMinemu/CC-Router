@@ -1,5 +1,5 @@
 import type { AnthropicContent, AnthropicMessagesRequest } from "./anthropic-types.js";
-import type { OpenAIInputItem, OpenAIInputRole, OpenAIResponsesRequest } from "./openai-responses-types.js";
+import type { OpenAIInputContent, OpenAIInputItem, OpenAIInputRole, OpenAIResponsesRequest } from "./openai-responses-types.js";
 import { parseModelRef } from "./model-ref.js";
 import type { ModelRoutingConfig } from "./model-ref.js";
 
@@ -16,16 +16,25 @@ function messageToOpenAIItems(role: OpenAIInputRole, content: AnthropicContent):
   }
 
   const items: OpenAIInputItem[] = [];
-  let pendingText: Array<{ type: typeof textType; text: string }> = [];
+  let pendingContent: OpenAIInputContent[] = [];
   const flushText = () => {
-    if (pendingText.length === 0) return;
-    items.push({ role, content: pendingText });
-    pendingText = [];
+    if (pendingContent.length === 0) return;
+    items.push({ role, content: pendingContent });
+    pendingContent = [];
   };
 
   for (const block of content) {
     if (block.type === "text") {
-      pendingText.push({ type: textType, text: block.text });
+      pendingContent.push({ type: textType, text: block.text });
+      continue;
+    }
+    if (block.type === "image") {
+      if (role !== "assistant") pendingContent.push({
+        type: "input_image",
+        image_url: block.source.type === "url"
+          ? block.source.url
+          : `data:${block.source.media_type};base64,${block.source.data}`,
+      });
       continue;
     }
 
@@ -40,7 +49,7 @@ function messageToOpenAIItems(role: OpenAIInputRole, content: AnthropicContent):
       continue;
     }
 
-    items.push({
+    if (block.type === "tool_result") items.push({
       type: "function_call_output",
       call_id: block.tool_use_id,
       output: typeof block.content === "string"

@@ -5,6 +5,13 @@ export interface AnthropicTextBlock {
   text: string;
 }
 
+export interface AnthropicImageBlock {
+  type: "image";
+  source:
+    | { type: "url"; url: string }
+    | { type: "base64"; media_type: "image/jpeg" | "image/png" | "image/gif" | "image/webp"; data: string };
+}
+
 export interface AnthropicToolUseBlock {
   type: "tool_use";
   id: string;
@@ -21,7 +28,7 @@ export interface AnthropicToolResultBlock {
 
 export type AnthropicContent =
   | string
-  | Array<AnthropicTextBlock | AnthropicToolUseBlock | AnthropicToolResultBlock>;
+  | Array<AnthropicTextBlock | AnthropicImageBlock | AnthropicToolUseBlock | AnthropicToolResultBlock>;
 
 export interface AnthropicMessage {
   role: AnthropicRole;
