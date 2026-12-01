@@ -1,5 +1,6 @@
 import type {
   AnthropicContent,
+  AnthropicImageBlock,
   AnthropicMessagesRequest,
   AnthropicTextBlock,
   AnthropicToolResultBlock,
@@ -23,16 +24,15 @@ function parseArguments(args: string): unknown {
   }
 }
 
-function textFromOpenAI(block: OpenAIInputContent): string {
-  return block.text;
-}
-
 function messageContentToAnthropic(message: OpenAIInputMessage): AnthropicContent {
-  const blocks = message.content.map((block): AnthropicTextBlock => ({
-    type: "text",
-    text: textFromOpenAI(block),
-  }));
-  if (blocks.length === 1) return blocks[0].text;
+  const blocks = message.content.map((block): AnthropicTextBlock | AnthropicImageBlock => {
+    if (block.type !== "input_image") return { type: "text", text: block.text };
+    const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,(.+)$/.exec(block.image_url);
+    return match
+      ? { type: "image", source: { type: "base64", media_type: match[1] as "image/jpeg" | "image/png" | "image/gif" | "image/webp", data: match[2] } }
+      : { type: "image", source: { type: "url", url: block.image_url } };
+  });
+  if (blocks.length === 1 && blocks[0].type === "text") return blocks[0].text;
   return blocks;
 }
 
@@ -41,7 +41,7 @@ function normalizeRole(role: OpenAIInputMessage["role"]): "user" | "assistant" {
 }
 
 type AnthropicMessage = AnthropicMessagesRequest["messages"][number];
-type AnthropicBlock = AnthropicTextBlock | AnthropicToolUseBlock | AnthropicToolResultBlock;
+type AnthropicBlock = AnthropicTextBlock | AnthropicImageBlock | AnthropicToolUseBlock | AnthropicToolResultBlock;
 
 function isFunctionCall(item: OpenAIInputItem): item is OpenAIFunctionCall {
   return "type" in item && item.type === "function_call";

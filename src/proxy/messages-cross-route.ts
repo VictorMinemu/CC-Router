@@ -11,6 +11,7 @@ import type { AnthropicMessagesRequest } from "../protocol/anthropic-types.js";
 import type { OpenAIFunctionCall, OpenAIResponseCompleted, OpenAIResponseOutputItem } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
+import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.js";
 
 declare module "express-serve-static-core" {
   interface Request {
@@ -25,6 +26,7 @@ export interface MessagesCrossProviderRouteOptions {
   prepareOpenAIAccount?: (account: OpenAISubscriptionAccount) => Promise<boolean>;
   forwardOpenAI?: ForwardOpenAI;
   modelRouting?: ModelRoutingConfig;
+  onUsage?: (req: Request, details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage }) => void;
 }
 
 function isAnthropicMessagesRequest(value: unknown): value is AnthropicMessagesRequest {
@@ -359,7 +361,9 @@ export function mountMessagesCrossProviderRoute(
         body,
         stream: body.stream === true,
       });
+      const usage = readOpenAIUsage(upstream.clone());
       await sendOpenAIAsAnthropic(upstream, res, req.body.stream === true);
+      opts.onUsage?.(req, { accountId: account.id, model: body.model, statusCode: upstream.status, usage: await usage });
     },
   );
 }

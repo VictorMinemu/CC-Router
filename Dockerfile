@@ -17,6 +17,8 @@ ENV NODE_ENV=production
 # Port defaults — overridden by docker-compose environment section
 ENV PORT=3456
 ENV ACCOUNTS_PATH=/app/accounts.json
+# API keys and usage history live on a volume so they survive re-creation
+ENV DB_PATH=/data/router.db
 
 # Install only production deps
 COPY package*.json ./

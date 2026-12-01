@@ -21,6 +21,11 @@ export const CONFIG_PATH =
   process.env["CONFIG_PATH"] ??
   path.join(CONFIG_DIR, "config.json");
 
+// Keys, usage events and hourly rollups — SQLite, owned by the proxy process
+export const DB_PATH =
+  process.env["DB_PATH"] ??
+  path.join(CONFIG_DIR, "router.db");
+
 // Anonymous telemetry state — install id + opt-in flag
 export const TELEMETRY_PATH =
   process.env["TELEMETRY_PATH"] ??
