@@ -1,3 +1,19 @@
+## 0.8.3 (2026-12-02)
+
+Fixes found by running the official Anthropic and OpenAI SDKs, Claude Code and the
+Codex CLI against a production server.
+
+### Fixed
+
+- **`/v1/responses` without `stream: true` returned the raw event stream** instead of a
+  Response object, so the OpenAI SDK's `responses.create()` failed. The ChatGPT backend
+  always streams; the stream is now collected into the Response object, and a failed or
+  cut-off stream becomes an OpenAI error (`400 context_length_exceeded` when the input
+  is too long). Codex CLI, which always streams, was not affected.
+- **An unknown bare model id on `/v1/messages` (`gpt-no-such-model`) answered
+  `503 overloaded_error` "No Claude account"** when the server had no Claude accounts.
+  It now answers `404 not_found_error` with suggestions.
+
 ## 0.8.2 (2026-12-01)
 
 The Anthropic Messages API (`/v1/messages`) with ChatGPT models now behaves like the

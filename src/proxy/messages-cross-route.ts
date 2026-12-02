@@ -377,7 +377,9 @@ export function mountMessagesCrossProviderRoute(
 
     const resolved = await opts.catalog.resolve(requested);
     if (resolved.ok && resolved.provider === "openai_subscription") return resolved.publicId;
-    if (!prefixed) return null;
+    // A bare id the catalog places with Claude goes to the Claude path; one
+    // no provider knows is a 404, not "no Claude account".
+    if (!prefixed && (resolved.ok || resolved.status !== 404)) return null;
     res.status(resolved.ok ? 404 : resolved.status).json(anthropicError(
       "not_found_error",
       resolved.ok ? `The model "${requested}" is not an OpenAI model` : resolved.message,
