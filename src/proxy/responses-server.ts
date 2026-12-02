@@ -1,7 +1,7 @@
 import express from "express";
 import type { Express, Request, Response } from "express";
 import { selectRoute } from "../providers/route-selector.js";
-import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
+import { codexSessionHeaders, forwardOpenAICodexResponse, keySessionId } from "../providers/openai/codex-transport.js";
 import type { OpenAIResponsesRequest } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
@@ -148,6 +148,7 @@ export function mountResponsesRoutes(app: Express, opts: ResponsesRoutesOptions)
       account,
       body,
       stream: body.stream === true,
+      headers: codexSessionHeaders(req.headers, (request as { prompt_cache_key?: unknown }).prompt_cache_key, keySessionId(req._ccKeyId)),
     });
     const usage = readOpenAIUsage(upstream.clone());
     await sendUpstreamResponse(upstream, res, body.stream === true);

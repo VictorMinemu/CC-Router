@@ -15,6 +15,7 @@ import { mountResponsesRoutes } from "../proxy/responses-server.js";
 import { ModelCatalog } from "../providers/model-catalog.js";
 import { normalizeModels } from "../providers/model-discovery.js";
 import type { OpenAIResponsesRequest } from "../protocol/openai-responses-types.js";
+import { codexSessionHeaders } from "../providers/openai/codex-transport.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -370,5 +371,36 @@ describe("context window exceeded", () => {
       expect(text).toContain("prompt is too long");
       expect(text).not.toContain("Invalid or incomplete");
     });
+  });
+});
+
+describe("session id for the backend prompt cache", () => {
+  it("takes Codex's or Claude Code's session id, then the fallbacks, and ignores junk", () => {
+    expect(codexSessionHeaders({ "session-id": "abc-1" }, "key")).toEqual({ "session-id": "abc-1" });
+    expect(codexSessionHeaders({ "x-claude-code-session-id": "cc-2" }, "key")).toEqual({ "session-id": "cc-2" });
+    expect(codexSessionHeaders({ "session-id": "bad value\n" }, undefined, "key-3")).toEqual({ "session-id": "key-3" });
+    expect(codexSessionHeaders({})).toEqual({});
+  });
+
+  it("is sent to the backend by /v1/messages and /v1/responses", async () => {
+    const seen: Array<Record<string, string> | undefined> = [];
+    const messages = express();
+    mountMessagesCrossProviderRoute(messages, {
+      getOpenAIAccount: () => account,
+      catalog: catalogWithOpenAIOnly(),
+      forwardOpenAI: async ({ headers }) => { seen.push(headers); return completedStream("ok"); },
+    });
+    mountResponsesRoutes(messages, {
+      getOpenAIAccount: () => account,
+      catalog: catalogWithOpenAIOnly(),
+      forwardOpenAI: async ({ headers }) => { seen.push(headers); return completedStream("ok"); },
+    });
+    await withServer(messages, async base => {
+      await fetch(`${base}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-claude-code-session-id": "claude-session" }, body: JSON.stringify({ model: "gpt-6.2-sol", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }) });
+      await fetch(`${base}/v1/responses`, { method: "POST", headers: { "content-type": "application/json", "session-id": "codex-session" }, body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi", stream: true }) });
+      await post(`${base}/v1/responses`, { model: "gpt-6.2-sol", input: "hi", stream: true, prompt_cache_key: "sdk-key" });
+      await post(`${base}/v1/responses`, { model: "gpt-6.2-sol", input: "hi", stream: true });
+    });
+    expect(seen.map(h => h?.["session-id"])).toEqual(["claude-session", "codex-session", "sdk-key", expect.stringMatching(/^[0-9a-f]{36}$/)]);
   });
 });
