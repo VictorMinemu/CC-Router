@@ -6,7 +6,7 @@ import { openAIResponseToAnthropicMessage } from "../protocol/openai-response-to
 import { OpenAIProtocolError } from "../protocol/openai-function-call.js";
 import { createOpenAIStreamToAnthropicNormalizer } from "../protocol/openai-stream-to-anthropic.js";
 import { encodeSseEvent, parseSseLines } from "../protocol/sse.js";
-import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
+import { codexSessionHeaders, forwardOpenAICodexResponse, keySessionId } from "../providers/openai/codex-transport.js";
 import type { AnthropicMessagesRequest } from "../protocol/anthropic-types.js";
 import type { OpenAIFunctionCall, OpenAIResponseCompleted, OpenAIResponseOutputItem } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
@@ -439,6 +439,7 @@ export function mountMessagesCrossProviderRoute(
       account,
       body,
       stream: body.stream === true,
+      headers: codexSessionHeaders(req.headers, keySessionId(req._ccKeyId)),
     });
     const usage = readOpenAIUsage(upstream.clone());
     await sendOpenAIAsAnthropic(upstream, res, request.stream === true, estimateAnthropicInputTokens(request));

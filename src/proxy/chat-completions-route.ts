@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "crypto";
+import { randomUUID } from "crypto";
 import express, { type Express, type Request, type Response } from "express";
-import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
+import { forwardOpenAICodexResponse, keySessionId } from "../providers/openai/codex-transport.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelCatalog } from "../providers/model-catalog.js";
 import { selectRoute } from "../providers/route-selector.js";
@@ -103,7 +103,7 @@ export function mountChatCompletionsRoute(app: Express, opts: ChatCompletionsOpt
       if (validation) return openAIError(res, 400, validation, "invalid_request_error");
       const route = selectRoute(request.model, opts.modelRouting);
       provider = route.provider === "anthropic_subscription" ? "anthropic" : "openai";
-      const sessionId = sessionIdFor(req._ccKeyId);
+      const sessionId = keySessionId(req._ccKeyId);
       const hideReasoning = reasoningPlan(request)?.exclude === true;
       declare(res, "x-cc-router-ignored-params", droppedParams(request, provider));
 
@@ -466,10 +466,6 @@ function codexHeaders(account: OpenAISubscriptionAccount, sessionId: string): Re
     session_id: sessionId,
     ...(accountId ? { "chatgpt-account-id": accountId } : {}),
   };
-}
-
-function sessionIdFor(keyId: string | null | undefined): string {
-  return createHash("sha256").update(keyId ?? "cc-router-legacy").digest("hex").slice(0, 36);
 }
 
 function chatGptAccountId(token: string): string | undefined {
