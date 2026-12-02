@@ -15,6 +15,7 @@ import { mountResponsesRoutes } from "../proxy/responses-server.js";
 import { ModelCatalog } from "../providers/model-catalog.js";
 import { normalizeModels } from "../providers/model-discovery.js";
 import type { OpenAIResponsesRequest } from "../protocol/openai-responses-types.js";
+import { codexSessionHeaders } from "../providers/openai/codex-transport.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -217,6 +218,14 @@ describe("/v1/messages served by OpenAI", () => {
     expect(seen).toEqual(["gpt-6.2-sol", "gpt-6.2-sol"]);
   });
 
+  it("answers 404 for a bare id no provider knows, instead of sending it to the Claude path", async () => {
+    await withServer(app(() => completedStream("")), async base => {
+      const res = await post(`${base}/v1/messages`, { model: "gpt-no-such-model", max_tokens: 10, messages: [{ role: "user", content: "hi" }] });
+      expect(res.status).toBe(404);
+      expect((await res.json() as { error: { type: string } }).error.type).toBe("not_found_error");
+    });
+  });
+
   it("estimates count_tokens for OpenAI models and passes Claude ones through", async () => {
     await withServer(app(() => completedStream("")), async base => {
       const res = await post(`${base}/v1/messages/count_tokens`, { model: "openai/gpt-6.2-sol", messages: [{ role: "user", content: "x".repeat(400) }] });
@@ -271,6 +280,45 @@ describe("/v1/responses (Codex clients)", () => {
     expect(seen[0].model).toBe("gpt-6.2-sol");
   });
 
+  it("returns the Response object when the client did not ask for a stream", async () => {
+    const stream = () => {
+      const message = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Roma", annotations: [] }] };
+      const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "f", arguments: "{}", status: "completed" };
+      const events = [
+        { type: "response.created", response: { id: "resp_1", status: "in_progress", output: [] } },
+        { type: "response.output_item.done", output_index: 1, item: call },
+        { type: "response.output_item.done", output_index: 0, item: message },
+        { type: "response.completed", response: { id: "resp_1", model: "gpt-6.2-sol", status: "completed", output: [], usage: { input_tokens: 5, output_tokens: 1 } } },
+      ];
+      return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    };
+    await withServer(app(stream), async base => {
+      for (const body of [{ model: "gpt-6.2-sol", input: "x" }, { model: "gpt-6.2-sol", input: "x", stream: false }]) {
+        const res = await post(`${base}/v1/responses`, body);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("application/json");
+        const json = await res.json() as { object: string; status: string; output: Array<{ type: string }>; usage: unknown };
+        expect(json.object).toBe("response");
+        expect(json.status).toBe("completed");
+        expect(json.output.map(item => item.type)).toEqual(["message", "function_call"]);
+        expect(json.usage).toEqual({ input_tokens: 5, output_tokens: 1 });
+      }
+    });
+  });
+
+  it("turns a failed or truncated stream into an OpenAI error when not streaming", async () => {
+    const failed = () => new Response(`data: ${JSON.stringify({ type: "response.failed", response: { error: { code: "server_error", message: "boom" } } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    const truncated = () => new Response(`data: ${JSON.stringify({ type: "response.created", response: {} })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    const tooLong = () => new Response(`data: ${JSON.stringify({ type: "response.failed", response: { error: { code: "context_length_exceeded", message: "Your input exceeds the context window of this model." } } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    for (const [forward, status, code] of [[failed, 502, "server_error"], [truncated, 502, null], [tooLong, 400, "context_length_exceeded"]] as const) {
+      await withServer(app(forward), async base => {
+        const res = await post(`${base}/v1/responses`, { model: "gpt-6.2-sol", input: "x" });
+        expect(res.status).toBe(status);
+        expect((await res.json() as { error: { code: string | null } }).error.code).toBe(code);
+      });
+    }
+  });
+
   it("answers errors with the OpenAI error object", async () => {
     const rejected = () => new Response(JSON.stringify({ detail: "Bad tool" }), { status: 400, headers: { "content-type": "text/event-stream" } });
     await withServer(app(rejected), async base => {
@@ -323,5 +371,36 @@ describe("context window exceeded", () => {
       expect(text).toContain("prompt is too long");
       expect(text).not.toContain("Invalid or incomplete");
     });
+  });
+});
+
+describe("session id for the backend prompt cache", () => {
+  it("takes Codex's or Claude Code's session id, then the fallbacks, and ignores junk", () => {
+    expect(codexSessionHeaders({ "session-id": "abc-1" }, "key")).toEqual({ "session-id": "abc-1" });
+    expect(codexSessionHeaders({ "x-claude-code-session-id": "cc-2" }, "key")).toEqual({ "session-id": "cc-2" });
+    expect(codexSessionHeaders({ "session-id": "bad value\n" }, undefined, "key-3")).toEqual({ "session-id": "key-3" });
+    expect(codexSessionHeaders({})).toEqual({});
+  });
+
+  it("is sent to the backend by /v1/messages and /v1/responses", async () => {
+    const seen: Array<Record<string, string> | undefined> = [];
+    const messages = express();
+    mountMessagesCrossProviderRoute(messages, {
+      getOpenAIAccount: () => account,
+      catalog: catalogWithOpenAIOnly(),
+      forwardOpenAI: async ({ headers }) => { seen.push(headers); return completedStream("ok"); },
+    });
+    mountResponsesRoutes(messages, {
+      getOpenAIAccount: () => account,
+      catalog: catalogWithOpenAIOnly(),
+      forwardOpenAI: async ({ headers }) => { seen.push(headers); return completedStream("ok"); },
+    });
+    await withServer(messages, async base => {
+      await fetch(`${base}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-claude-code-session-id": "claude-session" }, body: JSON.stringify({ model: "gpt-6.2-sol", max_tokens: 10, messages: [{ role: "user", content: "hi" }] }) });
+      await fetch(`${base}/v1/responses`, { method: "POST", headers: { "content-type": "application/json", "session-id": "codex-session" }, body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi", stream: true }) });
+      await post(`${base}/v1/responses`, { model: "gpt-6.2-sol", input: "hi", stream: true, prompt_cache_key: "sdk-key" });
+      await post(`${base}/v1/responses`, { model: "gpt-6.2-sol", input: "hi", stream: true });
+    });
+    expect(seen.map(h => h?.["session-id"])).toEqual(["claude-session", "codex-session", "sdk-key", expect.stringMatching(/^[0-9a-f]{36}$/)]);
   });
 });

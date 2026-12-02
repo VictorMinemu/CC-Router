@@ -1,13 +1,14 @@
 import express from "express";
 import type { Express, Request, Response } from "express";
 import { selectRoute } from "../providers/route-selector.js";
-import { forwardOpenAICodexResponse } from "../providers/openai/codex-transport.js";
+import { codexSessionHeaders, forwardOpenAICodexResponse, keySessionId } from "../providers/openai/codex-transport.js";
 import type { OpenAIResponsesRequest } from "../protocol/openai-responses-types.js";
 import type { OpenAISubscriptionAccount } from "../providers/openai/token-refresher.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import type { ModelCatalog } from "../providers/model-catalog.js";
 import { readOpenAIUsage, type OpenAIUsage } from "./openai-usage.js";
 import { upstreamErrorMessage } from "../protocol/anthropic-compat.js";
+import { collectResponsesStream } from "./responses-collect.js";
 
 type ForwardOpenAI = typeof forwardOpenAICodexResponse;
 
@@ -53,7 +54,7 @@ function normalizeResponsesRequest(value: unknown): OpenAIResponsesRequest | str
   return body as unknown as OpenAIResponsesRequest;
 }
 
-async function sendUpstreamResponse(upstream: globalThis.Response, res: Response): Promise<void> {
+async function sendUpstreamResponse(upstream: globalThis.Response, res: Response, clientStream: boolean): Promise<void> {
   if (!upstream.ok) {
     // The ChatGPT backend answers errors as {detail} and the transport labels
     // them as a stream; clients expect the OpenAI error object.
@@ -68,6 +69,12 @@ async function sendUpstreamResponse(upstream: globalThis.Response, res: Response
   }
 
   const contentType = upstream.headers.get("content-type");
+  if (!clientStream && contentType?.includes("text/event-stream")) {
+    const collected = collectResponsesStream(await upstream.text());
+    if (collected.ok) res.status(200).json(collected.response);
+    else sendError(res, collected.status, collected.type, collected.message, collected.code);
+    return;
+  }
   if (contentType) res.setHeader("content-type", contentType);
 
   res.status(upstream.status);
@@ -141,9 +148,10 @@ export function mountResponsesRoutes(app: Express, opts: ResponsesRoutesOptions)
       account,
       body,
       stream: body.stream === true,
+      headers: codexSessionHeaders(req.headers, (request as { prompt_cache_key?: unknown }).prompt_cache_key, keySessionId(req._ccKeyId)),
     });
     const usage = readOpenAIUsage(upstream.clone());
-    await sendUpstreamResponse(upstream, res);
+    await sendUpstreamResponse(upstream, res, body.stream === true);
     opts.onUsage?.(req, { accountId: account.id, model: route.upstreamModel, statusCode: upstream.status, usage: await usage });
   });
 }
