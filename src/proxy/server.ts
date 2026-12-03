@@ -9,7 +9,7 @@ import { TokenPool, EmptyPoolError } from "./token-pool.js";
 import { needsRefresh, refreshAccountToken, refreshAndPersist, persistAccountTokens, persistAccountSettings, startRefreshLoop, reloginHint } from "./token-refresher.js";
 import { startAccountSync } from "./account-sync.js";
 import { loadAccounts, loadOpenAIAccounts, accountsFileExists, readAccountsFromPath, readConfig, writeConfig, getProxyRequestTimeoutMs, migrateLegacyAccountProviders, setProviderAccountsEnabled, upsertAccountRecord, removeAccountRecordById } from "../config/manager.js";
-import { checkForUpdate, performUpdate, restartSelf } from "../utils/self-update.js";
+import { checkForUpdate, getCurrentVersion, performUpdate, restartSelf } from "../utils/self-update.js";
 import { trackEvent, startHeartbeat } from "../utils/telemetry.js";
 import { loadTelemetryState } from "../config/telemetry.js";
 import { logRoute, logError, logStartup } from "./logger.js";
@@ -31,6 +31,9 @@ import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
 import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
 import { probeKeyCount } from "../storage/db.js";
+import { queryUsageStats } from "../storage/stats-repo.js";
+import { mountStatusRoutes } from "./status-route.js";
+import { configuredStatusOrigin, saveStatusLink, statusLink } from "../utils/status-link.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
@@ -329,8 +332,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   // If a proxySecret is configured, all requests must present it as EITHER
   //   "Authorization: Bearer <secret>" (Claude Code CLI, HTTP clients)
   //   OR "x-api-key: <secret>" (Claude Desktop via mitmproxy, Anthropic SDK)
-  // The /cc-router/health endpoint is always exempt so monitoring and PM2
-  // healthchecks keep working.
+  // Health checks are exempt. The web dashboard handles its own authentication.
   const { proxySecret } = initialConfig;
   // If the keys database already existed, keys may be issued: a store that
   // fails to open must not silently turn the proxy into an open relay.
@@ -353,11 +355,40 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       + "refusing every request without the admin secret (503). Fix or move the file aside and restart.",
     ));
   }
-  app.use(createKeyAuthMiddleware({
+  const proxyAuth = createKeyAuthMiddleware({
     registry: keys.registry,
     legacySecret: proxySecret,
     failClosed,
-  }));
+  });
+
+  const statusPublicUrl = process.env["CC_ROUTER_STATUS_URL"] || initialConfig.statusPublicUrl;
+  const statusOrigin = configuredStatusOrigin(statusPublicUrl);
+  if (statusPublicUrl && !statusOrigin) {
+    console.warn(chalk.yellow("Invalid dashboard URL. Using the router's detected address."));
+  }
+  const dashboardAccess = mountStatusRoutes(app, {
+    authorizeAdmin: proxySecret ? proxyAuth : undefined,
+    secureCookie: statusOrigin?.startsWith("https:"),
+    getLive: () => {
+      pool.sweepExpiredCooldowns();
+      const accounts = [
+        ...pool.getAll().map(publicAnthropicAccountView),
+        ...openAIAccounts.map(a => ({ ...publicOpenAIAccountView(a), usageLimits: a.usageLimits })),
+      ];
+      return {
+        status: accounts.some(a => a.healthy) ? "ok" : "degraded",
+        version: getCurrentVersion(),
+        mode,
+        uptime: stats.getUptimeSeconds(),
+        accounts,
+      };
+    },
+    getUsage: (since, until) => {
+      if (!keys.usageRepo) return null;
+      return queryUsageStats(keys.usageRepo.rawDb(), { since, until });
+    },
+  });
+  app.use(proxyAuth);
 
   // ─── Health endpoint (cc-router internal, NOT proxied) ────────────────────
   app.get("/cc-router/health", (_req, res) => {
@@ -680,6 +711,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     details: { accountId: string; model: string; statusCode: number; usage: OpenAIUsage },
   ): void => {
     const ts = Date.now();
+    const elapsedMs = req._startTime === undefined ? undefined : Math.max(0, ts - req._startTime);
     const keyId = req._ccKeyId ?? null;
     // Same billable definition as the proxied path: input + output + cache.
     const u = details.usage;
@@ -701,12 +733,18 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       cacheReadTokens: details.usage.cacheReadTokens ?? 0,
       cacheCreationTokens: details.usage.cacheCreationTokens ?? 0,
       statusCode: details.statusCode,
-      durationMs: req._startTime ? ts - req._startTime : 0,
+      durationMs: elapsedMs ?? 0,
+      completedDurationMs: elapsedMs,
       path: req.path,
       source: req.headers["x-claude-code-session-id"] ? "cli" : "api",
       error: details.statusCode >= 400 ? `Upstream provider returned ${details.statusCode}` : null,
     });
   };
+
+  app.use("/v1", (req, _res, next) => {
+    req._startTime = Date.now();
+    next();
+  });
 
   mountChatCompletionsRoute(app, {
     getAnthropicAccount: () => {
@@ -842,7 +880,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
           onInput: (usage) => applyInputUsage(entry, usage),
           onOutput: (usage) => applyOutputUsage(entry, usage),
           onFinish: () => {
-            const keyId = (req as Request)._ccKeyId ?? null;
+            const request = req as Request;
+            const keyId = request._ccKeyId ?? null;
+            const elapsedMs = request._startTime === undefined ? undefined : Math.max(0, Date.now() - request._startTime);
             const inputTokens = entry.inputTokens ?? 0;
             const outputTokens = entry.outputTokens ?? 0;
             const cacheReadTokens = entry.cacheReadTokens ?? 0;
@@ -859,7 +899,8 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
               cacheReadTokens,
               cacheCreationTokens,
               statusCode: entry.statusCode ?? 0,
-              durationMs: entry.durationMs ?? 0,
+              durationMs: elapsedMs ?? entry.durationMs ?? 0,
+              completedDurationMs: elapsedMs,
               path: entry.path ?? "",
               source: entry.source ?? "",
               error: entry.type === "error" ? (entry.details ?? null) : null,
@@ -940,7 +981,6 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     }
 
     req._ccAccount = account;
-    req._startTime = Date.now();
     const source = req.headers["x-claude-code-session-id"]
       ? "cli" as const
       : req.headers["x-api-key"]
@@ -1016,17 +1056,27 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   // HOST env var lets teams bind to 0.0.0.0 for LAN/VPS shared access.
   // Defaults to 127.0.0.1 (localhost-only) for single-user safety.
   const host = process.env["HOST"] ?? "127.0.0.1";
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     // Write PID for daemon/service process management
     if (process.env["CC_ROUTER_DAEMON"] === "1") {
       writePid(process.pid);
     }
 
     const totalAccountCount = accounts.length + openAIAccounts.length;
-    logStartup(port, host, mode, target, {
+    const address = server.address();
+    const listeningPort = address && typeof address === "object" ? address.port : port;
+    logStartup(listeningPort, host, mode, target, {
       anthropic: accounts.length,
       openai: openAIAccounts.length,
     });
+    try {
+      const url = statusLink(host, listeningPort, dashboardAccess.token, statusOrigin);
+      if (process.stdout.isTTY) console.log(chalk.cyan(`  Dashboard: ${url}`));
+      saveStatusLink(listeningPort, url);
+      if (!process.stdout.isTTY) console.log(chalk.gray(`  Dashboard link: cc-router status --web --port ${listeningPort}`));
+    } catch {
+      console.warn(chalk.yellow("Could not save the dashboard access link."));
+    }
     if (autoUpdate) console.log(chalk.gray("  Auto-update: enabled (patch/minor)"));
 
     // Anonymous telemetry — fire-and-forget, never blocks proxy startup.

@@ -2,6 +2,7 @@ import type { Command } from "commander";
 import chalk from "chalk";
 import { PROXY_PORT } from "../config/paths.js";
 import { readConfig } from "../config/manager.js";
+import { readStatusLink } from "../utils/status-link.js";
 
 /**
  * Resolves where the proxy's HTTP API lives and which bearer token to use.
@@ -49,10 +50,22 @@ export function registerStatus(program: Command): void {
   program
     .command("status")
     .description("Live dashboard: account health, request counts, recent routing log")
-    .option("--port <port>", "Proxy port to connect to", String(PROXY_PORT))
+    .option("--port <port>", "Proxy port to connect to")
     .option("--json", "Output current stats as JSON and exit (non-interactive)")
-    .action(async (opts: { port: string; json?: boolean }) => {
-      const port = parseInt(opts.port, 10);
+    .option("--web", "Print this server's browser dashboard access link")
+    .action(async (opts: { port?: string; json?: boolean; web?: boolean }) => {
+      const port = opts.port ? parseInt(opts.port, 10) : PROXY_PORT;
+
+      if (opts.web) {
+        const preferredPort = opts.port ? port : readConfig().runPreferences?.port ?? port;
+        const link = readStatusLink(preferredPort) ?? (!opts.port ? readStatusLink(port) : undefined);
+        if (link) console.log(link);
+        else {
+          console.error(chalk.red("No running router has published a dashboard link for this port."));
+          process.exitCode = 1;
+        }
+        return;
+      }
 
       if (opts.json) {
         await jsonOutput(port);

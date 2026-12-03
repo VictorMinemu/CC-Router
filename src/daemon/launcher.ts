@@ -7,6 +7,7 @@ import { LOG_PATH, PROXY_PORT } from "../config/paths.js";
 import { ensureConfigDir } from "../config/manager.js";
 import { writePid, getRunningPid, isProcessAlive, removePid, isProxyRunning } from "./pid.js";
 import { isWindows } from "../utils/platform.js";
+import { readStatusLink } from "../utils/status-link.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -27,6 +28,7 @@ export async function launchDaemon(opts: LaunchOptions = {}): Promise<boolean> {
   if (await isProxyRunning(port)) {
     console.log(chalk.green(`✓ CC-Router is already running on port ${port}`));
     console.log(chalk.gray(`  Logs: cc-router logs  |  Stop: cc-router stop`));
+    printDashboardLink(port);
     return true;
   }
 
@@ -73,12 +75,20 @@ export async function launchDaemon(opts: LaunchOptions = {}): Promise<boolean> {
 
   if (healthy) {
     console.log(chalk.green(`✓ CC-Router running in background on port ${port}`));
+    printDashboardLink(port);
     return true;
   } else {
     console.log(chalk.yellow(`⚠ Process started (PID ${child.pid}) but not yet responding.`));
     console.log(chalk.gray(`  Check logs: cc-router logs`));
     return false;
   }
+}
+
+function printDashboardLink(port: number): void {
+  const link = process.stdout.isTTY ? readStatusLink(port) : undefined;
+  console.log(link
+    ? chalk.cyan(`  Dashboard: ${link}`)
+    : chalk.gray(`  Dashboard link: cc-router status --web --port ${port}`));
 }
 
 /** Stop the cc-router daemon process. */

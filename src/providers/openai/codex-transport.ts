@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { OpenAIResponsesRequest } from "../../protocol/openai-responses-types.js";
-import type { OpenAISubscriptionAccount } from "./token-refresher.js";
+import type { CodexUsageLimits, CodexUsageWindow, OpenAISubscriptionAccount } from "./token-refresher.js";
 
 const CODEX_RESPONSES_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_CODEX_INSTRUCTIONS = "You are a concise coding assistant.";
@@ -26,7 +26,34 @@ export async function forwardOpenAICodexResponse(
     },
     body: JSON.stringify(body),
   });
+  const limits = readCodexUsageLimits(upstream.headers);
+  if (limits) opts.account.usageLimits = limits;
   return ensureEventStreamContentType(upstream);
+}
+
+function usageWindow(headers: Headers, name: "primary" | "secondary", nowSeconds: number): CodexUsageWindow | null {
+  const minutes = Number(headers.get(`x-codex-${name}-window-minutes`));
+  const reportedUsed = headers.get(`x-codex-${name}-used-percent`);
+  const used = Number(reportedUsed);
+  if (!reportedUsed?.trim() || !Number.isFinite(used) || !Number.isFinite(minutes) || minutes <= 0) return null;
+  const resetAt = Number(headers.get(`x-codex-${name}-reset-at`));
+  const resetAfter = Number(headers.get(`x-codex-${name}-reset-after-seconds`));
+  return {
+    usedPercent: Math.max(0, Math.min(100, used)),
+    windowMinutes: minutes,
+    resetAt: Number.isFinite(resetAt) && resetAt > 0
+      ? resetAt
+      : Number.isFinite(resetAfter) && resetAfter > 0 ? nowSeconds + resetAfter : 0,
+  };
+}
+
+/** The ChatGPT backend reports subscription usage in x-codex-* headers on every response. */
+export function readCodexUsageLimits(headers: Headers, now = Date.now()): CodexUsageLimits | null {
+  const nowSeconds = Math.floor(now / 1000);
+  const primary = usageWindow(headers, "primary", nowSeconds);
+  const secondary = usageWindow(headers, "secondary", nowSeconds);
+  if (!primary && !secondary) return null;
+  return { plan: headers.get("x-codex-plan-type") ?? "", primary, secondary, lastUpdated: now };
 }
 
 export function toCodexBackendRequest(body: OpenAIResponsesRequest): OpenAIResponsesRequest & {
