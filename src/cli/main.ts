@@ -30,7 +30,8 @@ registerSetup(program); registerStart(program); registerStop(program); registerR
 registerStatus(program); registerModels(program); registerAccounts(program); registerKeys(program);
 registerConfigure(program); registerDocker(program); registerUpdate(program); registerClient(program);
 registerTelemetry(program); registerLogs(program);
-if (!process.env["NO_UPDATE_NOTIFIER"] && !process.env["CI"]) {
+const webLinkOnly = process.argv[2] === "status" && process.argv.includes("--web");
+if (!webLinkOnly && !process.env["NO_UPDATE_NOTIFIER"] && !process.env["CI"]) {
   checkForUpdate().then((check) => {
     if (check.updateAvailable) process.on("exit", () => printUpdateBanner(check));
   }).catch(() => {});

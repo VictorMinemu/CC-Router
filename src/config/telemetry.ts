@@ -8,6 +8,7 @@ import { ensureConfigDir } from "./manager.js";
 // only so we can count unique installations instead of raw event volume.
 export interface TelemetryState {
   enabled: boolean;
+  usageTelemetry?: boolean;
   installId: string;
   firstRunAt: string;
 }
@@ -15,6 +16,7 @@ export interface TelemetryState {
 function defaultState(): TelemetryState {
   return {
     enabled: true,
+    usageTelemetry: true,
     installId: randomUUID(),
     firstRunAt: new Date().toISOString(),
   };
@@ -33,6 +35,7 @@ export function loadTelemetryState(): TelemetryState {
     // Fill any missing fields to keep the file forward-compatible
     const state: TelemetryState = {
       enabled: raw.enabled ?? true,
+      usageTelemetry: raw.usageTelemetry ?? true,
       installId: raw.installId ?? randomUUID(),
       firstRunAt: raw.firstRunAt ?? new Date().toISOString(),
     };
@@ -59,12 +62,20 @@ export function writeTelemetryState(state: TelemetryState): void {
 //   - DO_NOT_TRACK=1     (de-facto standard)
 //   - CC_ROUTER_TELEMETRY=0  (project-specific override)
 //   - `cc-router telemetry off` (persisted enabled: false)
-export function isTelemetryEnabled(): boolean {
-  if (process.env["DO_NOT_TRACK"] === "1") return false;
-  if (process.env["CC_ROUTER_TELEMETRY"] === "0") return false;
+function activeTelemetryState(): TelemetryState | undefined {
+  if (process.env["DO_NOT_TRACK"] === "1" || process.env["CC_ROUTER_TELEMETRY"] === "0") return undefined;
   try {
-    return loadTelemetryState().enabled;
+    const state = loadTelemetryState();
+    return state.enabled ? state : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+export function isTelemetryEnabled(): boolean {
+  return activeTelemetryState() !== undefined;
+}
+
+export function isUsageTelemetryEnabled(): boolean {
+  return activeTelemetryState()?.usageTelemetry === true;
 }

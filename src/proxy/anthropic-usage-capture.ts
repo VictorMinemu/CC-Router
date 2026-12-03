@@ -7,8 +7,8 @@ export interface UsageCaptureHandlers {
   onInput(usage: Record<string, number>): void;
   /** message_delta usage (SSE) or the full usage object (JSON). Called at most once. */
   onOutput(usage: Record<string, number>): void;
-  /** Called exactly once: when the body ends, or when the connection closes early. */
-  onFinish(): void;
+  /** Called once with whether the reply completed, including when usage is partial. */
+  onFinish(completed: boolean): void;
 }
 
 type UpstreamResponse = Readable & { headers: Record<string, unknown> };
@@ -20,12 +20,14 @@ function decompressorFor(encoding: string): Transform | null {
   return null;
 }
 
-interface BodyParser { push(text: string): void; end(): void; }
+interface BodyParser { push(text: string): void; end(): boolean; }
 
 function sseParser(h: UsageCaptureHandlers): BodyParser {
   let pending = "";
   let gotInput = false;
   let gotOutput = false;
+  let stopped = false;
+  let failed = false;
   const handleLine = (line: string) => {
     if (!line.startsWith("data:")) return;
     try {
@@ -42,6 +44,8 @@ function sseParser(h: UsageCaptureHandlers): BodyParser {
         gotOutput = true;
         h.onOutput(evt.usage);
       }
+      if (evt.type === "message_stop") stopped = true;
+      if (evt.type === "error") failed = true;
     } catch { /* not a usage event */ }
   };
   return {
@@ -54,6 +58,7 @@ function sseParser(h: UsageCaptureHandlers): BodyParser {
     end() {
       if (pending) handleLine(pending);
       pending = "";
+      return stopped && !failed;
     },
   };
 }
@@ -69,7 +74,9 @@ function jsonParser(h: UsageCaptureHandlers): BodyParser {
           h.onInput(parsed.usage);
           h.onOutput(parsed.usage);
         }
+        return true;
       } catch { /* error bodies and non-JSON are not billable */ }
+      return false;
     },
   };
 }
@@ -83,10 +90,10 @@ function jsonParser(h: UsageCaptureHandlers): BodyParser {
 export function captureAnthropicUsage(res: UpstreamResponse, h: UsageCaptureHandlers): void {
   let finished = false;
   let ended = false;
-  const finish = () => {
+  const finish = (completed: boolean) => {
     if (finished) return;
     finished = true;
-    h.onFinish();
+    h.onFinish(completed);
   };
 
   const contentType = String(res.headers["content-type"] ?? "");
@@ -95,23 +102,24 @@ export function captureAnthropicUsage(res: UpstreamResponse, h: UsageCaptureHand
     : contentType.includes("application/json") ? jsonParser(h) : null;
 
   if (!parser) {
-    res.on("end", finish);
-    res.on("close", finish);
+    res.on("end", () => finish(true));
+    res.on("close", () => finish(false));
     return;
   }
 
   const decoder = new StringDecoder("utf8");
   const decompressor = decompressorFor(String(res.headers["content-encoding"] ?? "").toLowerCase());
-  const complete = () => {
+  const complete = (transportCompleted: boolean) => {
+    if (finished) return;
     parser.push(decoder.end());
-    parser.end();
-    finish();
+    const replyCompleted = parser.end();
+    finish(transportCompleted && replyCompleted);
   };
 
   if (decompressor) {
     decompressor.on("data", (chunk: Buffer) => parser.push(decoder.write(chunk)));
-    decompressor.on("end", complete);
-    decompressor.on("error", complete);
+    decompressor.on("end", () => complete(ended));
+    decompressor.on("error", () => complete(false));
   }
 
   res.on("data", (chunk: Buffer) => {
@@ -121,11 +129,11 @@ export function captureAnthropicUsage(res: UpstreamResponse, h: UsageCaptureHand
   res.on("end", () => {
     ended = true;
     if (decompressor) decompressor.end();
-    else complete();
+    else complete(true);
   });
   res.on("close", () => {
     if (ended) return; // normal completion is reported by the end path
     decompressor?.destroy();
-    complete();
+    complete(false);
   });
 }

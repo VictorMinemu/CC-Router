@@ -1,3 +1,19 @@
+## 0.9.0 (2026-12-03)
+
+### Added
+
+- A web dashboard at `/cc-router/status` with hourly and daily traffic, token
+  usage, recent requests, and Claude and Codex subscription limits.
+- A dashboard access link generated on startup. `cc-router status --web` prints
+  the link with the detected network address or a configured public URL. Opening
+  it starts a seven-day browser session. Links and sessions rotate on restart.
+- Local API-key metrics for request counts, total tokens, and output tokens per
+  second. The dashboard uses its own SQLite reader to keep report queries off
+  the proxy's event loop.
+- Aggregate AI usage reports in Aptabase by four-hour UTC window and access type.
+  Reports omit persistent identifiers and can be turned off with
+  `"usageTelemetry": false` in `~/.cc-router/telemetry.json`.
+
 ## 0.8.3 (2026-12-02)
 
 Fixes found by running the official Anthropic and OpenAI SDKs, Claude Code and the

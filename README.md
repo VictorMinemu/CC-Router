@@ -7,15 +7,17 @@ CC-Router is a self-hosted, OpenRouter-style gateway: point any OpenAI SDK at it
 from openai import OpenAI
 
 client = OpenAI(base_url="http://localhost:3456/v1", api_key="ccr_...")
-client.chat.completions.create(model="anthropic/claude-sonnet-4-6", messages=[{"role": "user", "content": "Hi"}])
-client.chat.completions.create(model="openai/gpt-5-codex", messages=[{"role": "user", "content": "Hi"}])
+client.chat.completions.create(model="anthropic/claude-sonnet-5-5", messages=[{"role": "user", "content": "Hi"}])
+client.chat.completions.create(model="openai/gpt-6.2-sol", messages=[{"role": "user", "content": "Hi"}])
 client.images.generate(model="gpt-image-2.5-flare", prompt="A lighthouse at dawn")
 ```
 
 [![npm](https://img.shields.io/npm/v/ai-cc-router)](https://www.npmjs.com/package/ai-cc-router)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-![CC-Router Dashboard](assets/dashboard.png)
+![CC-Router web dashboard showing traffic, token usage, activity and account limits](assets/status-dashboard.png)
+
+*Dashboard with sample data.*
 
 ### Features
 
@@ -34,7 +36,7 @@ client.images.generate(model="gpt-image-2.5-flare", prompt="A lighthouse at dawn
 - **Client mode** — connect to a remote CC-Router from any machine with one command (`cc-router client connect <url>`)
 - **Claude Desktop support** — route Cowork / Agent-mode traffic through CC-Router via mitmproxy interception (macOS, Windows, Linux)
 - **Guided setup wizard** — `cc-router setup` signs accounts in with a code (works on headless servers) and configures everything
-- **Live dashboard** — real-time terminal UI showing account health, request counts, token usage, recent activity
+- **Usage dashboards** — [web status](#web-status-dashboard) with historical traffic and subscription usage, plus a live terminal dashboard for account and model management
 - **Proxy authentication** — optional Bearer / x-api-key secret for internet-exposed deployments
 - **Auto-update** — patch/minor releases install automatically (opt-out available)
 - **Multiple deployment modes** — background daemon, native OS auto-start (launchd/systemd), foreground, Docker Compose
@@ -306,11 +308,12 @@ cc-router revert             Same as stop --full
 
 cc-router status             Live dashboard (updates every 2s, press q to quit)
 cc-router status --json      Print current stats as JSON and exit
+cc-router status --web       Print this server's dashboard access link
 
 cc-router models list        List models discovered live from provider APIs
 cc-router models list --json Print discovered models + routing as JSON
-cc-router models set --claude-model anthropic/claude-sonnet-4-6
-cc-router models set --openai-model openai/gpt-5-codex
+cc-router models set --claude-model anthropic/claude-sonnet-5-5
+cc-router models set --openai-model openai/gpt-6.2-sol
 
 cc-router logs               View proxy logs (background mode)
 cc-router logs -f            Follow log output in real time
@@ -325,8 +328,8 @@ cc-router accounts remove <id>  Remove a Claude or OpenAI account
 
 cc-router configure          (Re)write ~/.claude/settings.json
 cc-router configure codex    (Re)write ~/.codex/config.toml for Codex CLI
-cc-router configure codex --model openai/gpt-5-codex
-cc-router configure models --claude-model claude-sonnet-4-6 --openai-model gpt-5-codex
+cc-router configure codex --model openai/gpt-6.2-sol
+cc-router configure models --claude-model claude-sonnet-5-5 --openai-model gpt-6.2-sol
 cc-router configure --show   Show current Claude Code proxy settings
 cc-router configure --remove Remove cc-router settings (same as revert without stopping)
 
@@ -370,7 +373,7 @@ Quotas count every token type, cache reads included, over 5-hour, 7-day and
 Windows are measured in hourly buckets, so they are slightly conservative: they
 cover between N and N+1 hours and block a little early rather than a little late.
 
-Key changes made from the CLI (create, revoke, limit) reach a running proxy within 5 seconds — no restart needed. Once any key exists, admin endpoints (`/cc-router/*`, used by the dashboard) require the admin `proxySecret`; API keys can never use them.
+Key changes made from the CLI (create, revoke, limit) reach a running proxy within 5 seconds — no restart needed. Once any key exists, admin endpoints such as `/cc-router/accounts` and `/cc-router/stats` require the admin `proxySecret`. Service API keys cannot use them.
 
 **The existing shared `proxySecret` keeps working**, treated as an unlimited
 key, so upgrading breaks nothing.
@@ -386,8 +389,8 @@ id picks the provider, and the same key and quota apply to both.
 
 | Model id | Runs on |
 | --- | --- |
-| `anthropic/<model>` (e.g. `anthropic/claude-sonnet-4-6`) | a connected Claude subscription |
-| `openai/<model>` (e.g. `openai/gpt-5-codex`) | a connected ChatGPT/Codex subscription |
+| `anthropic/<model>` (e.g. `anthropic/claude-sonnet-5-5`) | a connected Claude subscription |
+| `openai/<model>` (e.g. `openai/gpt-6.2-sol`) | a connected ChatGPT/Codex subscription |
 | `claude/sonnet`, `claude/opus`, `claude/haiku`, … | the newest active Claude model of that line |
 | `claude/default`, `openai/default` | the default model set with `cc-router configure models` |
 
@@ -402,7 +405,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:3456/v1", api_key="ccr_...")
 
 response = client.chat.completions.create(
-    model="anthropic/claude-sonnet-4-6",  # or openai/gpt-5-codex
+    model="anthropic/claude-sonnet-5-5",  # or openai/gpt-6.2-sol
     messages=[{"role": "user", "content": "Hello"}],
 )
 print(response.choices[0].message.content)
@@ -412,7 +415,7 @@ Streaming and function tools use the standard OpenAI shapes:
 
 ```python
 for chunk in client.chat.completions.create(
-    model="openai/gpt-5-codex",
+    model="openai/gpt-6.2-sol",
     messages=[{"role": "user", "content": "Explain WAL briefly"}],
     stream=True,
 ):
@@ -528,7 +531,7 @@ claude --model openai/gpt-6.2-sol
 
 Point an OpenRouter client at the router by changing only the base URL and the
 key. OpenRouter model ids work as they are, including dotted Claude versions
-(`anthropic/claude-sonnet-4.6` runs `claude-sonnet-4-6`). Responses follow
+(`anthropic/claude-sonnet-5.5` runs `claude-sonnet-5-5`). Responses follow
 OpenRouter's shape:
 
 - `usage` includes `prompt_tokens_details.cached_tokens`,
@@ -625,13 +628,13 @@ CC-Router exposes an OpenAI Responses-compatible endpoint for Codex CLI at `/v1/
 Configure Codex:
 
 ```bash
-cc-router configure codex --model openai/gpt-5-codex
+cc-router configure codex --model openai/gpt-6.2-sol
 ```
 
 This writes a managed provider block to `~/.codex/config.toml`:
 
 ```toml
-model = "openai/gpt-5-codex"
+model = "openai/gpt-6.2-sol"
 model_provider = "cc-router"
 
 [model_providers.cc-router]
@@ -645,8 +648,8 @@ Configure router-side model defaults and aliases:
 
 ```bash
 cc-router configure models \
-  --claude-model claude-sonnet-4-6 \
-  --openai-model gpt-5-codex
+  --claude-model claude-sonnet-5-5 \
+  --openai-model gpt-6.2-sol
 ```
 
 This writes `modelRouting` to `~/.cc-router/config.json`. It sets the Claude default, the OpenAI default, and practical aliases so `claude/sonnet`, `sonnet`, `openai/default`, and `openai/codex` resolve to the models you selected. Restart the router after changing these values.
@@ -657,12 +660,12 @@ Model discovery is dynamic. `GET /v1/models` returns an OpenAI-compatible model 
 curl http://localhost:3456/v1/models
 ```
 
-Results are provider-prefixed, for example `anthropic/claude-sonnet-4-6` and `openai/gpt-5-codex`. Configured aliases such as `openai/codex` are added when their upstream model is available. If one provider is temporarily unavailable, CC-Router still returns the models discovered from the other providers. The same list validates requests on `/v1/chat/completions`, `/v1/images/generations`, `/v1/responses` and `openai/*` requests on `/v1/messages` (see [Models](#models)).
+Results are provider-prefixed, for example `anthropic/claude-sonnet-5-5` and `openai/gpt-6.2-sol`. Configured aliases such as `openai/codex` are added when their upstream model is available. If one provider is temporarily unavailable, CC-Router still returns the models discovered from the other providers. The same list validates requests on `/v1/chat/completions`, `/v1/images/generations`, `/v1/responses` and `openai/*` requests on `/v1/messages` (see [Models](#models)).
 
 Then run Codex with the proxy secret in `CC_ROUTER_TOKEN` when your router is password-protected:
 
 ```bash
-CC_ROUTER_TOKEN=cc-rtr-your-secret codex -m openai/gpt-5.5
+CC_ROUTER_TOKEN=cc-rtr-your-secret codex -m openai/gpt-6.2-sol
 ```
 
 Model prefixes:
@@ -677,9 +680,9 @@ Examples after the configuration above:
 
 | Public model | Routed upstream model |
 |--------------|----------------------|
-| `openai/codex` | `gpt-5-codex` |
-| `openai/default` | `gpt-5-codex` |
-| `claude/sonnet` | `claude-sonnet-4-6` |
+| `openai/codex` | `gpt-6.2-sol` |
+| `openai/default` | `gpt-6.2-sol` |
+| `claude/sonnet` | `claude-sonnet-5-5` |
 
 Claude Code can also send a `/v1/messages` request with an `openai/*` model. CC-Router translates that Anthropic Messages request into an OpenAI Responses request and converts JSON or basic text SSE responses back into Anthropic-shaped message responses.
 
@@ -853,6 +856,20 @@ For a gentler approach, `cc-router stop` interactively asks what you want to cle
 
 ---
 
+## Web status dashboard
+
+Copy the dashboard link shown at startup or run `cc-router status --web` on the server. The first visit exchanges the link token for a seven-day browser session. The token is removed from the address bar, and the router generates a new link and clears all sessions when it restarts. The browser session grants access to the dashboard and its statistics.
+
+In server mode, the link includes a detected network IP and the listening port. If a reverse proxy or NAT changes the address, set `CC_ROUTER_STATUS_URL` or `statusPublicUrl` in the router config to the external origin, for example `https://router.example.com`. For Internet access, serve `/cc-router/status`, `/cc-router/status/session`, and `/cc-router/stats` through HTTPS. Treat the startup link like a password. Background services save it in a private local file for `cc-router status --web`.
+
+The page refreshes every 30 seconds while visible.
+
+- See hourly traffic for the last 24 hours, daily traffic for the last 7 or 30 days, or the full recorded history.
+- Switch between requests and tokens, inspect errors and latency, and see recent requests and usage by account, model, API key, and endpoint.
+- Check account health and the latest Claude and Codex subscription usage reported by each provider.
+
+The aggregate API key metrics show recorded requests, total tokens, and output tokens per second for successful requests with measured end-to-end durations. The dashboard computes its reports from SQLite. Usage totals come from persistent hourly rollups across restarts. Recent requests, latency, throughput, and the token breakdown depend on retained request events. Charts use UTC and include the hour containing the start of the selected period.
+
 ## Status dashboard
 
 ```bash
@@ -865,13 +882,13 @@ cc-router status
  OPERATIONS  base http://localhost:3456  ·  auth protected  ·  models dynamic
   Claude 2/2 healthy  OpenAI 1/1 healthy  ·  cross-route ready
   endpoints /v1/messages /v1/responses /v1/models /cc-router/accounts
-  routing claude=claude-sonnet-4-6 aliases[sonnet]  openai=gpt-5-codex aliases[codex]
+  routing claude=claude-sonnet-5-5 aliases[sonnet]  openai=gpt-6.2-sol aliases[codex]
   models [m] list/select  change [c] Claude [o] OpenAI
 
  MODELS  [m/r] refresh  [↑/↓] select  [c] Claude default  [o] OpenAI default
-  current claude=claude-sonnet-4-6  openai=gpt-5-codex
-  ▶ anthropic/claude-sonnet-4-6 Claude
-    openai/gpt-5-codex OpenAI
+  current claude=claude-sonnet-5-5  openai=gpt-6.2-sol
+  ▶ anthropic/claude-sonnet-5-5 Claude
+    openai/gpt-6.2-sol OpenAI
 
  ACCOUNTS  2/2 healthy
 
@@ -905,8 +922,8 @@ List and change models without waiting for a package update:
 
 ```bash
 cc-router models list
-cc-router models set --claude-model anthropic/claude-sonnet-4-6
-cc-router models set --openai-model openai/gpt-5-codex
+cc-router models set --claude-model anthropic/claude-sonnet-5-5
+cc-router models set --openai-model openai/gpt-6.2-sol
 ```
 
 When the proxy is running, `models set` updates the live router and persists the new defaults. If the proxy is offline, it writes the configuration for the next start.
@@ -927,7 +944,7 @@ See [docs/security.md](docs/security.md) for details.
 
 ## Telemetry
 
-CC-Router sends a handful of anonymous lifecycle events to [Aptabase](https://aptabase.com) (privacy-first, open source, EU-hosted). The goal is simple: know how many people use the project, which versions are live, and roughly how many instances are running — so we can prioritize fixes and features.
+CC-Router sends lifecycle events to [Aptabase](https://aptabase.com) to measure which versions are running and how many instances use the project.
 
 **What we send** — the entire payload lives in [`src/utils/telemetry.ts`](src/utils/telemetry.ts), audit it yourself:
 
@@ -939,9 +956,15 @@ CC-Router sends a handful of anonymous lifecycle events to [Aptabase](https://ap
 | `proxy_heartbeat`    | Every hour while the proxy is running              | `uptime_minutes`, `account_count`        |
 | `telemetry_disabled` | When you run `cc-router telemetry off`           | —                                        |
 
-Plus anonymous system props with every event: `appVersion`, `osName` (macOS/Linux/Windows), `osVersion`, `locale`, `engineVersion` (Node), and an anonymous `installId` (random UUID generated on first run, stored in `~/.cc-router/telemetry.json`).
+Lifecycle events include app and runtime versions, OS, locale, and a random installation ID stored in `~/.cc-router/telemetry.json`.
 
-**What we never send**: IPs, OAuth tokens, account names, request content, prompts, responses, URLs, hostnames, usernames, file paths — nothing that could identify you or your usage patterns.
+### Aggregate AI usage
+
+`ai_usage_4h` reports request totals, rounded token counts, cache reads, and measured output throughput by four-hour UTC window. It separates traffic authenticated with an API key from other traffic. A category needs at least 20 requests before CC-Router reports it. Throughput needs 20 successfully completed, timed responses with output tokens. Use `timed_output_tokens / timed_seconds` on aggregate totals to compare weighted throughput across windows.
+
+Usage reports use a fresh session ID per event and omit the installation ID, OS, locale, keys, accounts, models, prompts, and responses. Aptabase processes the sending server's IP transiently to derive a daily pseudonym and approximate location. [Aptabase privacy policy](https://aptabase.com/legal/privacy)
+
+Usage reports are enabled by default when telemetry is enabled. To keep the lifecycle events and disable AI usage reports, set `"usageTelemetry": false` in `~/.cc-router/telemetry.json`. The router checks the setting while it runs.
 
 **Disable it** — three ways, any one works:
 

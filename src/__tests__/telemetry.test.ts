@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from "vitest";
 import * as fs from "fs";
 
 // ─── Isolated temp directory for every run ───────────────────────────────────
@@ -22,8 +22,10 @@ import {
   loadTelemetryState,
   writeTelemetryState,
   isTelemetryEnabled,
+  isUsageTelemetryEnabled,
   type TelemetryState,
 } from "../config/telemetry.js";
+import { startUsageTelemetry } from "../utils/usage-telemetry.js";
 
 beforeEach(() => {
   fs.mkdirSync(MOCK_DIR, { recursive: true });
@@ -121,14 +123,69 @@ describe("isTelemetryEnabled", () => {
   });
 });
 
+describe("aggregate AI usage telemetry", () => {
+  const start = Date.UTC(2026, 11, 3);
+  const windowMs = 4 * 3_600_000;
+  const sample = { keyed: true, input: 70, output: 30, cacheRead: 100, cacheWrite: 10, completedMs: 1000 };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(start);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("sends only rounded aggregates with a fresh session ID after the window ends", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const installId = loadTelemetryState().installId;
+    const observe = startUsageTelemetry();
+    for (let i = 0; i < 20; i++) observe(sample);
+    observe({ ...sample, keyed: false }); // A lone request should never be reported.
+    expect(fetchMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(windowMs);
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][0]).toBe("https://eu.aptabase.com/api/v0/events");
+    const body = fetchMock.mock.calls[0][1]?.body as string;
+    expect(body).not.toContain(installId);
+    const [event] = JSON.parse(body);
+    expect(JSON.parse(body)).toHaveLength(1);
+    expect(event.eventName).toBe("ai_usage_4h");
+    expect(event.systemProps).toEqual({ isDebug: false, sdkVersion: "cc-router-usage@1" });
+    expect(event.props).toEqual({
+      utc_day: 4, utc_hour: 0, access: "api_key", requests: 20,
+      input_tokens: 1400, output_tokens: 600, cache_read_tokens: 2000, total_tokens: 4200,
+      timed_output_tokens: 600, timed_seconds: 20, output_tokens_per_second: 30,
+    });
+
+    for (let i = 0; i < 20; i++) observe(sample);
+    await vi.advanceTimersByTimeAsync(windowMs);
+    const [next] = JSON.parse(fetchMock.mock.calls[1][1]?.body as string);
+    expect(next.sessionId).not.toBe(event.sessionId);
+    expect(next.props.utc_hour).toBe(4);
+  });
+
+  it("discards buffered usage on opt-out without disabling lifecycle telemetry", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const observe = startUsageTelemetry();
+    for (let i = 0; i < 20; i++) observe(sample);
+    writeTelemetryState({ ...loadTelemetryState(), usageTelemetry: false });
+    expect(isUsageTelemetryEnabled()).toBe(false);
+    expect(isTelemetryEnabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(windowMs);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 // ─── trackEvent (HTTP client) ────────────────────────────────────────────────
 
 describe("trackEvent", () => {
-  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  let fetchSpy: MockInstance<typeof fetch>;
 
   beforeEach(() => {
-    fetchSpy.mockReset();
-    fetchSpy.mockResolvedValue(new Response("ok", { status: 200 }));
+    fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("ok", { status: 200 }));
   });
 
   afterEach(() => {
