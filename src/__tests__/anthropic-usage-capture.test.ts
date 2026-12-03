@@ -22,7 +22,7 @@ describe("captureAnthropicUsage", () => {
     const onFinish = vi.fn();
     captureAnthropicUsage(upstream, { onInput: vi.fn(), onOutput: vi.fn(), onFinish });
     upstream.end(JSON.stringify({ usage: { input_tokens: 10, output_tokens: 5 } }));
-    await vi.waitFor(() => expect(onFinish).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(onFinish).toHaveBeenCalledExactlyOnceWith(true));
   });
 
   it("reads usage from a gzip-compressed JSON response (no free requests)", async () => {
@@ -43,8 +43,8 @@ describe("captureAnthropicUsage", () => {
     const onOutput = vi.fn();
     const onFinish = vi.fn();
     captureAnthropicUsage(upstream, { onInput, onOutput, onFinish });
-    upstream.end(gzipSync(sse([START, DELTA])));
-    await vi.waitFor(() => expect(onFinish).toHaveBeenCalledOnce());
+    upstream.end(gzipSync(sse([START, DELTA, { type: "message_stop" }])));
+    await vi.waitFor(() => expect(onFinish).toHaveBeenCalledExactlyOnceWith(true));
     expect(onInput).toHaveBeenCalledWith(expect.objectContaining({ input_tokens: 100 }));
     expect(onOutput).toHaveBeenCalledWith(expect.objectContaining({ output_tokens: 40 }));
   });
@@ -56,7 +56,7 @@ describe("captureAnthropicUsage", () => {
     captureAnthropicUsage(upstream, { onInput, onOutput: vi.fn(), onFinish });
     upstream.write(sse([START]));
     upstream.destroy();
-    await vi.waitFor(() => expect(onFinish).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(onFinish).toHaveBeenCalledExactlyOnceWith(false));
     expect(onInput).toHaveBeenCalledWith(expect.objectContaining({ input_tokens: 100 }));
   });
 

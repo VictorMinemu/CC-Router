@@ -868,7 +868,7 @@ The page refreshes every 30 seconds while visible.
 - Switch between requests and tokens, inspect errors and latency, and see recent requests and usage by account, model, API key, and endpoint.
 - Check account health and the latest Claude and Codex subscription usage reported by each provider.
 
-The aggregate API key metrics show recorded requests, total tokens, and output tokens per second for successful requests with measured end-to-end durations. These metrics are computed locally from SQLite and carry no key or user identifiers. Usage totals come from persistent hourly rollups across restarts. Recent requests, latency, throughput, and the token breakdown depend on retained request events. Charts use UTC and include the hour containing the start of the selected period.
+The aggregate API key metrics show recorded requests, total tokens, and output tokens per second for successful requests with measured end-to-end durations. The dashboard computes its reports from SQLite. Usage totals come from persistent hourly rollups across restarts. Recent requests, latency, throughput, and the token breakdown depend on retained request events. Charts use UTC and include the hour containing the start of the selected period.
 
 ## Status dashboard
 
@@ -944,7 +944,7 @@ See [docs/security.md](docs/security.md) for details.
 
 ## Telemetry
 
-CC-Router sends a handful of anonymous lifecycle events to [Aptabase](https://aptabase.com) (privacy-first, open source, EU-hosted). The goal is simple: know how many people use the project, which versions are live, and roughly how many instances are running — so we can prioritize fixes and features.
+CC-Router sends lifecycle events to [Aptabase](https://aptabase.com) to measure which versions are running and how many instances use the project.
 
 **What we send** — the entire payload lives in [`src/utils/telemetry.ts`](src/utils/telemetry.ts), audit it yourself:
 
@@ -956,9 +956,15 @@ CC-Router sends a handful of anonymous lifecycle events to [Aptabase](https://ap
 | `proxy_heartbeat`    | Every hour while the proxy is running              | `uptime_minutes`, `account_count`        |
 | `telemetry_disabled` | When you run `cc-router telemetry off`           | —                                        |
 
-Plus anonymous system props with every event: `appVersion`, `osName` (macOS/Linux/Windows), `osVersion`, `locale`, `engineVersion` (Node), and an anonymous `installId` (random UUID generated on first run, stored in `~/.cc-router/telemetry.json`).
+Lifecycle events include app and runtime versions, OS, locale, and a random installation ID stored in `~/.cc-router/telemetry.json`.
 
-**What we never send**: IPs, OAuth tokens, account names, request content, prompts, responses, URLs, hostnames, usernames, file paths — nothing that could identify you or your usage patterns.
+### Aggregate AI usage
+
+`ai_usage_4h` reports request totals, rounded token counts, cache reads, and measured output throughput by four-hour UTC window. It separates traffic authenticated with an API key from other traffic. A category needs at least 20 requests before CC-Router reports it. Throughput needs 20 successfully completed, timed responses with output tokens. Use `timed_output_tokens / timed_seconds` on aggregate totals to compare weighted throughput across windows.
+
+Usage reports use a fresh session ID per event and omit the installation ID, OS, locale, keys, accounts, models, prompts, and responses. Aptabase processes the sending server's IP transiently to derive a daily pseudonym and approximate location. [Aptabase privacy policy](https://aptabase.com/legal/privacy)
+
+Usage reports are enabled by default when telemetry is enabled. To keep the lifecycle events and disable AI usage reports, set `"usageTelemetry": false` in `~/.cc-router/telemetry.json`. The router checks the setting while it runs.
 
 **Disable it** — three ways, any one works:
 

@@ -3,7 +3,7 @@ import express from "express";
 import { describe, expect, it } from "vitest";
 import { HOUR_MS } from "../keys/windows.js";
 import { readCodexUsageLimits } from "../providers/openai/codex-transport.js";
-import { mountStatusRoutes, resolveSince } from "../proxy/status-route.js";
+import { mountStatusRoutes, resolveSince, stripDashboardCookie } from "../proxy/status-route.js";
 import { openDatabase, runMigrations } from "../storage/db.js";
 import { queryUsageStats } from "../storage/stats-repo.js";
 import { UsageRepo, type UsageEventInput } from "../storage/usage-repo.js";
@@ -34,6 +34,8 @@ describe("dashboard browser sessions", () => {
       getLive: () => ({ status: "ok", version: "test", mode: "test", uptime: 0, accounts: [] }),
       getUsage: () => null,
     });
+    app.use(stripDashboardCookie);
+    app.get("/cc-router/fallback", (req, res) => res.json({ cookie: req.headers.cookie }));
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     const address = server.address();
@@ -63,6 +65,8 @@ describe("dashboard browser sessions", () => {
       expect(rawCookie).not.toContain(token);
       const headers = { cookie: rawCookie.split(";")[0] };
       expect((await fetch(base + "/stats", { headers })).status).toBe(200);
+      const fallback = await fetch(base + "/fallback", { headers: { cookie: headers.cookie + "; unrelated=1" } });
+      expect(await fallback.json()).toEqual({ cookie: "unrelated=1" });
       expect(await (await fetch(base + "/status/", { headers })).text()).toContain('id="dashboard"');
       expect((await fetch(base + "/status/session", { method: "DELETE", headers })).status).toBe(204);
       expect((await fetch(base + "/stats", { headers })).status).toBe(401);
@@ -102,8 +106,8 @@ describe("dashboard ranges", () => {
       };
       repo.insertBatch([
         { ...sample, ts: HOUR - 1 },
-        sample,
-        { ...sample, ts: HOUR + 1, durationMs: 850 },
+        { ...sample, completedDurationMs: 250 },
+        { ...sample, ts: HOUR + 1, durationMs: 850, completedDurationMs: 850 },
         { ...sample, ts: HOUR + 2, statusCode: 429, durationMs: 5000 },
       ]);
       const report = queryUsageStats(db, { since: HOUR + 15 * 60_000, until: NOW });

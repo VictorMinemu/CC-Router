@@ -7,7 +7,7 @@ import { STATUS_LOGIN_HTML, STATUS_LOGIN_SCRIPT, STATUS_PAGE_HTML, STATUS_SCRIPT
 
 const DAY_MS = 24 * 3_600_000;
 const SESSION_TTL_MS = 7 * DAY_MS;
-const SESSION_COOKIE = "cc_router_status";
+const SESSION_COOKIE_PREFIX = "cc_router_status_";
 const COOKIE_PATH = "/cc-router";
 const STATUS_RANGES = {
   "24h": DAY_MS,
@@ -26,11 +26,13 @@ export interface StatusLiveView {
 
 export interface StatusRouteOptions {
   /** Null when the usage store is unavailable (the page still shows live account health). */
-  getUsage: (since: number, until: number) => UsageStatsReport | null;
+  getUsage: (since: number, until: number) => UsageStatsReport | null | Promise<UsageStatsReport | null>;
   getLive: () => StatusLiveView;
   /** Present only when a proxy admin secret is configured. Browser sessions are dashboard-only. */
   authorizeAdmin?: RequestHandler;
   secureCookie?: boolean;
+  /** Port distinguishes instances that share a hostname. */
+  port?: number;
   now?: () => number;
 }
 
@@ -60,8 +62,22 @@ const PAGE_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-function browserSession(req: Request): string | undefined {
-  return req.headers.cookie?.match(/(?:^|;\s*)cc_router_status=([A-Za-z0-9_-]{43})(?:;|$)/)?.[1];
+export const stripDashboardCookie: RequestHandler = (req, _res, next) => {
+  const cookies = req.headers.cookie;
+  if (cookies?.includes(SESSION_COOKIE_PREFIX)) {
+    const remaining = cookies.split(";").map(cookie => cookie.trim())
+      .filter(cookie => cookie && !cookie.startsWith(SESSION_COOKIE_PREFIX));
+    if (remaining.length) req.headers.cookie = remaining.join("; ");
+    else delete req.headers.cookie;
+  }
+  next();
+};
+
+function browserSession(req: Request, cookieName: string): string | undefined {
+  const prefix = cookieName + "=";
+  const session = req.headers.cookie?.split(";").map(cookie => cookie.trim())
+    .find(cookie => cookie.startsWith(prefix))?.slice(prefix.length);
+  return session && /^[A-Za-z0-9_-]{43}$/.test(session) ? session : undefined;
 }
 
 function unauthorized(res: Response): void {
@@ -74,9 +90,10 @@ export function mountStatusRoutes(app: Express, opts: StatusRouteOptions): { tok
   const token = randomBytes(32).toString("base64url");
   const tokenBytes = Buffer.from(token);
   const sessions = new Map<string, number>();
+  const cookieName = SESSION_COOKIE_PREFIX + (opts.port ?? 3456);
 
   const authorized = (req: Request): boolean => {
-    const session = browserSession(req);
+    const session = browserSession(req, cookieName);
     if (!session) return false;
     const expiresAt = sessions.get(session);
     if (expiresAt === undefined) return false;
@@ -113,19 +130,19 @@ export function mountStatusRoutes(app: Express, opts: StatusRouteOptions): { tok
     for (const [session, expiresAt] of sessions) {
       if (expiresAt <= time) sessions.delete(session);
     }
-    const oldSession = browserSession(req);
+    const oldSession = browserSession(req, cookieName);
     if (oldSession) sessions.delete(oldSession);
     const session = randomBytes(32).toString("base64url");
     sessions.set(session, time + SESSION_TTL_MS);
-    res.cookie(SESSION_COOKIE, session, { ...cookieOptions(req), maxAge: SESSION_TTL_MS });
+    res.cookie(cookieName, session, { ...cookieOptions(req), maxAge: SESSION_TTL_MS });
     res.status(204).end();
   });
 
   app.delete("/cc-router/status/session", (req: Request, res: Response) => {
     res.set("cache-control", "no-store");
-    const session = browserSession(req);
+    const session = browserSession(req, cookieName);
     if (session) sessions.delete(session);
-    res.clearCookie(SESSION_COOKIE, cookieOptions(req));
+    res.clearCookie(cookieName, cookieOptions(req));
     res.status(204).end();
   });
 
@@ -134,14 +151,19 @@ export function mountStatusRoutes(app: Express, opts: StatusRouteOptions): { tok
     if (authorized(req)) return next();
     if (opts.authorizeAdmin) return opts.authorizeAdmin(req, res, next);
     unauthorized(res);
-  }, (req: Request, res: Response) => {
+  }, async (req: Request, res: Response, next) => {
     const until = now();
     const since = resolveSince(req.query, until);
     if (since === null) {
       res.status(400).json({ error: "range must be 24h, 7d, 30d or all, or since a past Unix time in ms" });
       return;
     }
-    res.json({ generatedAt: until, live: opts.getLive(), usage: opts.getUsage(since, until) });
+    try {
+      const usage = await opts.getUsage(since, until);
+      res.json({ generatedAt: until, live: opts.getLive(), usage });
+    } catch (error) {
+      next(error);
+    }
   });
   return { token };
 }

@@ -39,7 +39,7 @@ export function statusLink(
 ): string {
   let address = host;
   if (host === "0.0.0.0" || host === "::") {
-    const candidates = host === "0.0.0.0" ? addresses.filter(ip => isIP(ip) === 4) : addresses;
+    const candidates = addresses.filter(ip => !ip.includes("%") && (host === "::" || isIP(ip) === 4));
     address = candidates.find(ip => !local.check(ip, isIP(ip) === 6 ? "ipv6" : "ipv4")) ?? candidates[0] ?? "localhost";
   } else if (host === "127.0.0.1" || host === "::1") {
     address = "localhost";

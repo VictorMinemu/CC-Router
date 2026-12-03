@@ -37,30 +37,26 @@ export function currentSchemaVersion(db: DatabaseSync): number {
 }
 
 export function runMigrations(db: DatabaseSync): number {
-  ensureMigrationTable(db);
-  const from = currentSchemaVersion(db);
-  const pending = MIGRATIONS.filter((migration) => migration.version > from).sort(
-    (a, b) => a.version - b.version,
-  );
-  if (pending.length === 0) return 0;
-
-  const record = db.prepare(
-    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-  );
-  for (const migration of pending) {
-    db.exec("BEGIN");
-    try {
-      db.exec(migration.sql);
-      record.run(migration.version, migration.name, Date.now());
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw new Error(
-        `Migration ${migration.version} (${migration.name}) failed: ${(error as Error).message}`,
-      );
+  // Hold the write lock before reading the version so two processes can't apply the same migration.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const from = currentSchemaVersion(db);
+    const pending = MIGRATIONS.filter(migration => migration.version > from).sort((a, b) => a.version - b.version);
+    const record = db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)");
+    for (const migration of pending) {
+      try {
+        db.exec(migration.sql);
+        record.run(migration.version, migration.name, Date.now());
+      } catch (error) {
+        throw new Error(`Migration ${migration.version} (${migration.name}) failed: ${(error as Error).message}`);
+      }
     }
+    db.exec("COMMIT");
+    return pending.length;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
-  return pending.length;
 }
 
 export function closeDatabase(db: DatabaseSync): void {

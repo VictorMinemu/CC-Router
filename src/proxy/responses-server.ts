@@ -152,6 +152,6 @@ export function mountResponsesRoutes(app: Express, opts: ResponsesRoutesOptions)
     });
     const usage = readOpenAIUsage(upstream.clone());
     await sendUpstreamResponse(upstream, res, body.stream === true);
-    opts.onUsage?.(req, { accountId: account.id, model: route.upstreamModel, statusCode: upstream.status, usage: await usage });
+    opts.onUsage?.(req, { accountId: account.id, model: route.upstreamModel, statusCode: res.statusCode, usage: await usage });
   });
 }

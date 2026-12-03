@@ -120,16 +120,18 @@ export function queryUsageStats(db: DatabaseSync, opts: { since: number; until: 
 
   const detail = db.prepare(
     `SELECT SUM(input_tokens) AS i, SUM(output_tokens) AS o, SUM(cache_read_tokens) AS cr, SUM(cache_creation_tokens) AS cc,
-            COUNT(*) AS events, SUM(CASE WHEN status_code < 400 THEN 1 ELSE 0 END) AS ok
+            COUNT(*) AS events, COUNT(completed_duration_ms) FILTER (WHERE status_code BETWEEN 200 AND 299) AS timed
        FROM usage_events WHERE ts >= ? AND ts < ?`,
-  ).get(since, until) as { i: number | null; o: number | null; cr: number | null; cc: number | null; events: number; ok: number | null } | undefined;
+  ).get(since, until) as { i: number | null; o: number | null; cr: number | null; cc: number | null; events: number; timed: number } | undefined;
 
-  const okCount = detail?.ok ?? 0;
+  const okCount = detail?.timed ?? 0;
   const percentile = (p: number): number | null => {
     if (okCount === 0) return null;
     const offset = Math.ceil(okCount * p) - 1;
     const row = db.prepare(
-      "SELECT duration_ms AS d FROM usage_events WHERE ts >= ? AND ts < ? AND status_code < 400 ORDER BY duration_ms LIMIT 1 OFFSET ?",
+      `SELECT completed_duration_ms AS d FROM usage_events
+        WHERE ts >= ? AND ts < ? AND status_code BETWEEN 200 AND 299 AND completed_duration_ms IS NOT NULL
+        ORDER BY completed_duration_ms LIMIT 1 OFFSET ?`,
     ).get(since, until, offset) as { d: number } | undefined;
     return row?.d ?? null;
   };

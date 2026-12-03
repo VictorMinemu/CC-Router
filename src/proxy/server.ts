@@ -11,6 +11,7 @@ import { startAccountSync } from "./account-sync.js";
 import { loadAccounts, loadOpenAIAccounts, accountsFileExists, readAccountsFromPath, readConfig, writeConfig, getProxyRequestTimeoutMs, migrateLegacyAccountProviders, setProviderAccountsEnabled, upsertAccountRecord, removeAccountRecordById } from "../config/manager.js";
 import { checkForUpdate, getCurrentVersion, performUpdate, restartSelf } from "../utils/self-update.js";
 import { trackEvent, startHeartbeat } from "../utils/telemetry.js";
+import { startUsageTelemetry } from "../utils/usage-telemetry.js";
 import { loadTelemetryState } from "../config/telemetry.js";
 import { logRoute, logError, logStartup } from "./logger.js";
 import { stats } from "./stats.js";
@@ -31,8 +32,8 @@ import { mountChatCompletionsRoute } from "./chat-completions-route.js";
 import { mountImagesRoute } from "./images-route.js";
 import { captureAnthropicUsage } from "./anthropic-usage-capture.js";
 import { probeKeyCount } from "../storage/db.js";
-import { queryUsageStats } from "../storage/stats-repo.js";
-import { mountStatusRoutes } from "./status-route.js";
+import { createStatsReader } from "../storage/read-stats.js";
+import { mountStatusRoutes, stripDashboardCookie } from "./status-route.js";
 import { configuredStatusOrigin, saveStatusLink, statusLink } from "../utils/status-link.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
@@ -326,6 +327,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   });
 
   const app = express();
+  const observeUsage = startUsageTelemetry();
   const proxyRequestTimeoutMs = getProxyRequestTimeoutMs();
 
   // ─── Proxy auth middleware ─────────────────────────────────────────────────
@@ -369,6 +371,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   const dashboardAccess = mountStatusRoutes(app, {
     authorizeAdmin: proxySecret ? proxyAuth : undefined,
     secureCookie: statusOrigin?.startsWith("https:"),
+    port: statusOrigin ? Number(new URL(statusOrigin).port) || (statusOrigin.startsWith("https:") ? 443 : 80) : port,
     getLive: () => {
       pool.sweepExpiredCooldowns();
       const accounts = [
@@ -383,12 +386,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         accounts,
       };
     },
-    getUsage: (since, until) => {
-      if (!keys.usageRepo) return null;
-      return queryUsageStats(keys.usageRepo.rawDb(), { since, until });
-    },
+    getUsage: keys.usageRepo ? createStatsReader(DB_PATH) : () => null,
   });
-  app.use(proxyAuth);
+  app.use(stripDashboardCookie, proxyAuth);
 
   // ─── Health endpoint (cc-router internal, NOT proxied) ────────────────────
   app.get("/cc-router/health", (_req, res) => {
@@ -715,6 +715,15 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     const keyId = req._ccKeyId ?? null;
     // Same billable definition as the proxied path: input + output + cache.
     const u = details.usage;
+    const completedMs = !u.incomplete && details.statusCode >= 200 && details.statusCode < 300 ? elapsedMs : undefined;
+    observeUsage({
+      keyed: Boolean(keyId),
+      input: u.inputTokens,
+      output: u.outputTokens,
+      cacheRead: u.cacheReadTokens ?? 0,
+      cacheWrite: u.cacheCreationTokens ?? 0,
+      completedMs,
+    });
     stats.totalRequests++;
     if (details.statusCode >= 400) stats.totalErrors++;
     stats.totalInputTokens += u.inputTokens;
@@ -734,7 +743,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
       cacheCreationTokens: details.usage.cacheCreationTokens ?? 0,
       statusCode: details.statusCode,
       durationMs: elapsedMs ?? 0,
-      completedDurationMs: elapsedMs,
+      completedDurationMs: completedMs,
       path: req.path,
       source: req.headers["x-claude-code-session-id"] ? "cli" : "api",
       error: details.statusCode >= 400 ? `Upstream provider returned ${details.statusCode}` : null,
@@ -879,7 +888,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
         captureAnthropicUsage(proxyRes as IncomingMessage & { headers: Record<string, unknown> }, {
           onInput: (usage) => applyInputUsage(entry, usage),
           onOutput: (usage) => applyOutputUsage(entry, usage),
-          onFinish: () => {
+          onFinish: (completed) => {
             const request = req as Request;
             const keyId = request._ccKeyId ?? null;
             const elapsedMs = request._startTime === undefined ? undefined : Math.max(0, Date.now() - request._startTime);
@@ -887,6 +896,15 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
             const outputTokens = entry.outputTokens ?? 0;
             const cacheReadTokens = entry.cacheReadTokens ?? 0;
             const cacheCreationTokens = entry.cacheCreationTokens ?? 0;
+            const completedMs = completed && status >= 200 && status < 300 ? elapsedMs : undefined;
+            observeUsage({
+              keyed: Boolean(keyId),
+              input: inputTokens,
+              output: outputTokens,
+              cacheRead: cacheReadTokens,
+              cacheWrite: cacheCreationTokens,
+              completedMs,
+            });
             const tokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
             if (keyId && keys.registry) keys.registry.recordUsage(keyId, entry.ts, tokens);
             keys.writer?.enqueue({
@@ -900,7 +918,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
               cacheCreationTokens,
               statusCode: entry.statusCode ?? 0,
               durationMs: elapsedMs ?? entry.durationMs ?? 0,
-              completedDurationMs: elapsedMs,
+              completedDurationMs: completedMs,
               path: entry.path ?? "",
               source: entry.source ?? "",
               error: entry.type === "error" ? (entry.details ?? null) : null,

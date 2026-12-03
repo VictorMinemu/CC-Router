@@ -8,7 +8,11 @@
   the link with the detected network address or a configured public URL. Opening
   it starts a seven-day browser session. Links and sessions rotate on restart.
 - Local API-key metrics for request counts, total tokens, and output tokens per
-  second. The metrics are aggregated across service keys and stay in the router.
+  second. The dashboard uses its own SQLite reader to keep report queries off
+  the proxy's event loop.
+- Aggregate AI usage reports in Aptabase by four-hour UTC window and access type.
+  Reports omit persistent identifiers and can be turned off with
+  `"usageTelemetry": false` in `~/.cc-router/telemetry.json`.
 
 ## 0.8.3 (2026-12-02)
 
