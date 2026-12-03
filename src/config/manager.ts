@@ -205,6 +205,8 @@ export interface RunPreferences {
 
 export interface ProxyConfig {
   proxySecret?: string;
+  /** External HTTP(S) origin for web dashboard links. */
+  statusPublicUrl?: string;
   /** Upstream proxy request timeout in milliseconds. Default: 300000 (5 minutes). */
   proxyRequestTimeoutMs?: number;
   /** Deprecated typo-compatible alias for proxyRequestTimeoutMs. */

@@ -24,8 +24,8 @@ export function getCurrentVersion(): string {
 function semverDiff(current: string, latest: string): "major" | "minor" | "patch" | null {
   const c = current.split(".").map(Number);
   const l = latest.split(".").map(Number);
-  if (l[0] > c[0]) return "major";
-  if (l[1] > c[1]) return "minor";
+  if (l[0] !== c[0]) return l[0] > c[0] ? "major" : null;
+  if (l[1] !== c[1]) return l[1] > c[1] ? "minor" : null;
   if (l[2] > c[2]) return "patch";
   return null;
 }

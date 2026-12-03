@@ -104,6 +104,7 @@ export function syncAccountsFromDisk(targets: AccountSyncTargets): AccountSyncRe
       live.healthy = true;
       live.needsLogin = false;
       live.lastError = undefined;
+      live.usageLimits = undefined;
       result.reauthenticated.push(disk.id);
     }
     live.enabled = disk.enabled;

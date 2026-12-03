@@ -1,5 +1,6 @@
 import os from "os";
-import { isTelemetryEnabled, loadTelemetryState } from "../config/telemetry.js";
+import { randomInt } from "node:crypto";
+import { isTelemetryEnabled, isUsageTelemetryEnabled, loadTelemetryState } from "../config/telemetry.js";
 import { detectPlatform } from "./platform.js";
 import { getCurrentVersion } from "./self-update.js";
 
@@ -93,6 +94,42 @@ export async function trackEvent(
     });
   } catch {
     // Silently swallow — telemetry must never disrupt the proxy
+  }
+}
+
+export interface UsageTelemetrySummary {
+  utc_day: number;
+  utc_hour: number;
+  access: "api_key" | "other";
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  timed_output_tokens?: number;
+  timed_seconds?: number;
+  output_tokens_per_second?: number;
+}
+
+export async function trackUsageWindow(start: number, summaries: UsageTelemetrySummary[]): Promise<void> {
+  if (!summaries.length || !isUsageTelemetryEnabled()) return;
+  try {
+    const timestamp = new Date().toISOString();
+    const events = summaries.map(summary => ({
+      timestamp,
+      sessionId: String(Math.floor(start / 1000)) + String(randomInt(100_000_000)).padStart(8, "0"),
+      eventName: "ai_usage_4h",
+      systemProps: { isDebug: false, sdkVersion: "cc-router-usage@1" },
+      props: summary,
+    }));
+    await fetch(APTABASE_ENDPOINT + "s", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "App-Key": APTABASE_APP_KEY, "User-Agent": "CC-Router-Usage" },
+      body: JSON.stringify(events),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch {
+    // Usage summaries are best effort and are never retried or written to disk.
   }
 }
 

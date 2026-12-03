@@ -35,7 +35,23 @@ export type OpenAISubscriptionAccount = ProviderAccount & {
   lastRefresh?: number;
   /** Refresh token as last read from or written to accounts.json. */
   diskRefreshToken?: string;
+  /** Subscription usage from the last ChatGPT backend response. Runtime only, never persisted. */
+  usageLimits?: CodexUsageLimits;
 };
+
+export interface CodexUsageWindow {
+  usedPercent: number;
+  windowMinutes: number;
+  /** Unix time in seconds, or 0 when unknown. */
+  resetAt: number;
+}
+
+export interface CodexUsageLimits {
+  plan: string;
+  primary: CodexUsageWindow | null;
+  secondary: CodexUsageWindow | null;
+  lastUpdated: number;
+}
 
 /** Persists one account after a refresh. */
 export type PersistOpenAIAccount = (account: OpenAISubscriptionAccount) => void;

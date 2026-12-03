@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import chalk from "chalk";
-import { loadTelemetryState, writeTelemetryState, isTelemetryEnabled } from "../config/telemetry.js";
+import { loadTelemetryState, writeTelemetryState, isTelemetryEnabled, isUsageTelemetryEnabled } from "../config/telemetry.js";
 import { trackEvent } from "../utils/telemetry.js";
 
 export function registerTelemetry(program: Command): void {
@@ -57,13 +57,14 @@ function showStatus(): void {
   }
 
   console.log(`  Active:     ${isTelemetryEnabled() ? chalk.green("yes") : chalk.yellow("no")}`);
+  console.log(`  Usage:      ${isUsageTelemetryEnabled() ? "aggregated 4-hour summaries" : "disabled"}`);
   console.log(`  Install ID: ${chalk.dim(state.installId)}`);
   console.log(`  Since:      ${chalk.dim(state.firstRunAt)}`);
   console.log();
-  console.log(chalk.dim("  What we send:  version, OS, locale, lifecycle events (start, heartbeat)"));
-  console.log(chalk.dim("  What we DON'T: IPs, tokens, prompts, request content, account names"));
+  console.log(chalk.dim("  Usage summaries contain request counts, token counts and output throughput."));
   console.log(chalk.dim("  Source code:   src/utils/telemetry.ts"));
   console.log();
   console.log(chalk.dim("  Disable:  cc-router telemetry off"));
+  console.log(chalk.dim('  Usage only: set "usageTelemetry": false in ~/.cc-router/telemetry.json'));
   console.log(chalk.dim("  Or set:   DO_NOT_TRACK=1  |  CC_ROUTER_TELEMETRY=0"));
 }

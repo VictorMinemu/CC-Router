@@ -60,4 +60,9 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX idx_usage_hourly_key ON usage_hourly(key_id, hour_start);
     `,
   },
+  {
+    version: 2,
+    name: "completed_request_duration",
+    sql: "ALTER TABLE usage_events ADD COLUMN completed_duration_ms INTEGER",
+  },
 ];

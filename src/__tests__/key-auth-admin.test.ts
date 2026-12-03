@@ -101,6 +101,20 @@ describe("admin routes require the admin secret", () => {
     mw(makeReq("/cc-router/health"), makeRes(), next);
     expect(next).toHaveBeenCalledOnce();
   });
+
+  it("protects the stats admin fallback", () => {
+    const { mw, serviceKey } = makeSetup({ legacySecret: "admin" });
+    for (const [headers, status] of [
+      [{}, 401],
+      [{ authorization: `Bearer ${serviceKey}` }, 403],
+    ] as const) {
+      const next = vi.fn();
+      const res = makeRes();
+      mw(makeReq("/cc-router/stats", headers), res, next);
+      expect(res.statusCode).toBe(status);
+      expect(next).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("fail closed when the keys store is broken", () => {
