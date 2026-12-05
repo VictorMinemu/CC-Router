@@ -34,7 +34,11 @@ export interface StatusRouteOptions {
   /** Port distinguishes instances that share a hostname. */
   port?: number;
   now?: () => number;
+  /** Fixed dashboard token (at least 32 URL-safe characters). Random per start when omitted or invalid. */
+  token?: string;
 }
+
+const FIXED_TOKEN = /^[A-Za-z0-9_-]{32,}$/;
 
 /** Resolves `?since=<ms>` or `?range=24h|7d|30d|all` (default 24h). Aggregation starts at the containing hour. */
 export function resolveSince(query: Request["query"], now: number): number | null {
@@ -87,7 +91,7 @@ function unauthorized(res: Response): void {
 /** Mount before proxy auth. Only the stats API accepts the existing admin credential. */
 export function mountStatusRoutes(app: Express, opts: StatusRouteOptions): { token: string } {
   const now = opts.now ?? Date.now;
-  const token = randomBytes(32).toString("base64url");
+  const token = opts.token && FIXED_TOKEN.test(opts.token) ? opts.token : randomBytes(32).toString("base64url");
   const tokenBytes = Buffer.from(token);
   const sessions = new Map<string, number>();
   const cookieName = SESSION_COOKIE_PREFIX + (opts.port ?? 3456);

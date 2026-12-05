@@ -368,7 +368,12 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
   if (statusPublicUrl && !statusOrigin) {
     console.warn(chalk.yellow("Invalid dashboard URL. Using the router's detected address."));
   }
+  const statusToken = process.env["CC_ROUTER_STATUS_TOKEN"];
+  if (statusToken && !/^[A-Za-z0-9_-]{32,}$/.test(statusToken)) {
+    console.warn(chalk.yellow("Invalid CC_ROUTER_STATUS_TOKEN (need 32+ characters from A-Z a-z 0-9 _ -). Using a random token."));
+  }
   const dashboardAccess = mountStatusRoutes(app, {
+    token: statusToken,
     authorizeAdmin: proxySecret ? proxyAuth : undefined,
     secureCookie: statusOrigin?.startsWith("https:"),
     port: statusOrigin ? Number(new URL(statusOrigin).port) || (statusOrigin.startsWith("https:") ? 443 : 80) : port,
