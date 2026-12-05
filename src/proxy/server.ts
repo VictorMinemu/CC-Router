@@ -35,6 +35,7 @@ import { probeKeyCount } from "../storage/db.js";
 import { createStatsReader } from "../storage/read-stats.js";
 import { mountStatusRoutes, stripDashboardCookie } from "./status-route.js";
 import { configuredStatusOrigin, saveStatusLink, statusLink } from "../utils/status-link.js";
+import { requestedModelName } from "./request-model.js";
 import type { OpenAIUsage } from "./openai-usage.js";
 import type { ModelRoutingConfig } from "../protocol/model-ref.js";
 import chalk from "chalk";
@@ -1008,7 +1009,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<void> {
     req._pendingLog = {
       ts: Date.now(),
       accountId: account.id,
-      model: "-",
+      model: requestedModelName(req.body),
       type: "route",
       method: req.method,
       path: req.path,
