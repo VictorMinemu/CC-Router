@@ -25,6 +25,27 @@ describe("dashboard access links", () => {
   });
 });
 
+describe("dashboard fixed token", () => {
+  const mount = (token?: string) => mountStatusRoutes(express(), {
+    getLive: () => ({ status: "ok", version: "test", mode: "test", uptime: 0, accounts: [] }),
+    getUsage: () => null,
+    token,
+  });
+
+  it("uses a configured token so the dashboard link survives restarts", () => {
+    const fixed = "a".repeat(20) + "B".repeat(12) + "_-";
+    expect(mount(fixed).token).toBe(fixed);
+    expect(mount(fixed).token).toBe(mount(fixed).token);
+  });
+
+  it("falls back to a random token when the configured one is missing or too weak", () => {
+    expect(mount().token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(mount("short").token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(mount("has spaces " + "x".repeat(40)).token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(mount().token).not.toBe(mount().token);
+  });
+});
+
 describe("dashboard browser sessions", () => {
   it("requires its own session, even when the proxy has no API authentication", async () => {
     const app = express();
